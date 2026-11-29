@@ -1,5 +1,5 @@
 ガンダムタクティクス MOBILITY FLEET0079
-Windows 11 互換パッチ v1.4.1
+Windows 11 互換パッチ v1.4.2
 ========================================
 
 このパッチは、Windows 11 でガンダムタクティクスを遊べるようにするためのものです。
@@ -51,12 +51,15 @@ v1.4.0 からは、メニューバー、ウィンドウの位置と大きさの�
    C:\Program Files\BANDAI\GundamTactics。C:\G-TACT はセーブデータの保存先です)。
    ゲームのフォルダを install.bat の上にドラッグ&ドロップしても指定できます。
 6. 「よろしいですか? (Y/N)」と出たら Y を入力して Enter を押します。
+   続けて「互換性の設定を外しますか? (Y/N)」と出たときも Y を入力して Enter を
+   押します(パッチ前に設定した互換モードのままだと BGM が鳴りません。
+   外した設定は、パッチを外すと元に戻ります)。
 7. 「完了しました」と表示されたら終わりです。何かキーを押して画面を閉じます。
 8. ゲームのフォルダの gundam.exe をダブルクリックして遊んでください。
 
 ※ ゲームを C:\Program Files などに入れている場合は、途中で「このアプリが
   デバイスに変更を加えることを許可しますか?」と出ます。「はい」を選んでください。
-※ 以前のバージョン(v1.0.x / v1.1.0 / v1.2.0 / v1.2.1 / v1.2.2 / v1.3.0)のパッチを当てている場合も、そのまま同じ手順で
+※ 以前のバージョン(v1.0.x / v1.1.0 / v1.2.x / v1.3.0 / v1.4.0 / v1.4.1)のパッチを当てている場合も、そのまま同じ手順で
   上書きできます。先に元に戻す必要はありません。
 
 
@@ -214,6 +217,10 @@ CD の中身をフォルダへコピーしてから当てます。QuickTime も 
 - 「gundam.exe が想定しているファイルと違います」
     別のバージョンのゲームや、別のパッチを当てた gundam.exe の可能性が
     あります。ゲームを再インストールしてから、もう一度実行してください。
+- BGM が鳴らない、起動のたびに管理者の確認が出る
+    パッチを当てる前に設定した互換モードが残っています。gundam.exe を右クリック →
+    「プロパティ」→「互換性」タブでチェックをすべて外して「OK」を押してください
+    (「全ユーザーの設定を変更」の中にもチェックがあれば外します)。
 - 途中で失敗しても、ゲームのファイルは実行前の状態に自動で戻ります。
 - 解決しないときは、画面に表示された「詳細」のメッセージを添えてお知らせください。
 
@@ -421,6 +428,14 @@ Requirements and path restriction
   are available when a particular host setup still needs those compatibility
   options. When either option is used, the previous AppCompat entry (including
   its absence) is saved as `gundam_win11patch.state.json` beside the game.
+  A compatibility setting made on gundam.exe's Compatibility tab before
+  patching (for example `~ RUNASADMIN 16BITCOLOR WIN95`) is left untouched
+  by default; its Windows 95 mode keeps BGM silent because the MIDI
+  sequencer fails to open. `-ClearAppCompat` removes it after saving it in
+  the same sidecar, and revert puts it back; `install.bat` asks before using
+  it (with `-Yes` it does). Without a sidecar even `~ WIN95` counts as the
+  user's setting. Only the per-user value is changed; a value for
+  all users is reported, not changed.
 
 Apply
 -----
@@ -439,15 +454,18 @@ engine strips stray quotes and trailing backslashes from -InstallPath. The
 package's own files are kept in `patch_files\`, so extracting the ZIP inside
 the game folder never overwrites the game's QTIM32.DLL/CMGR32.DLL. The script verifies the stock hashes, checks every
   modified byte and code cave, stages replacements atomically, and keeps the
-  original executable as a verified temporary `gundam.exe.orig`. If an
-  unrelated AppCompat value already exists without this package's sidecar, the
-  script refuses to overwrite it. A failed transaction restores all files,
-  registry state, and the sidecar.
+  original executable as a verified temporary `gundam.exe.orig`.
+  `-RegisterAppCompat` and `-RunAsAdmin` refuse to overwrite an unrelated
+  AppCompat value that has no sidecar; a plain apply (v1.4.1 refused this
+  too) and `-ClearAppCompat` do not. Only gundam.exe's own value is written;
+  the other programs' compatibility settings are kept (v1.4.1 and earlier
+  recreated the Layers key empty when writing a value). A failed transaction
+  restores all files, registry state, and the sidecar.
 
-Updating from v1.0.2-v1.0.16, v1.1.0 or v1.2.0-v1.3.0: run the new apply.ps1 on the
+Updating from v1.0.2-v1.0.16, v1.1.0 or v1.2.0-v1.4.1: run the new apply.ps1 on the
 patched folder.
 It rebuilds gundam.exe from the verified `gundam.exe.orig`; no revert is
-needed first. A QTIM32.DLL proxy from v1.0.10-v1.3.0 and the CMGR32.DLL
+needed first. A QTIM32.DLL proxy from v1.0.10-v1.4.1 and the CMGR32.DLL
 proxy of v1.0.10-v1.3.0 are replaced in place (QTIM32R.DLL and CMGR32R.DLL
 must still be the verified original runtimes). To move the game
 to a longer folder, move the whole folder
@@ -464,8 +482,10 @@ all three hashes, removes the temporary QTIM32R.DLL and CMGR32R.DLL runtime
 backups, removes the hash-verified
 `gundam.exe.orig` and the proxy-generated `MidiLoop\*.MID` copies, and restores the AppCompat state recorded in
 `gundam_win11patch.state.json`. The sidecar is removed after a successful
-restore. Without a sidecar, only the package's own AppCompat values are
-removed; unrelated values are left untouched and cause a failure.
+restore. Without a sidecar the AppCompat value is left untouched (the
+package writes a value only together with a sidecar, and the Compatibility
+tab writes `~ WIN95` too); with one, a value other than the package values
+that the user set after applying is also kept. Neither makes the revert fail.
 
 Known limitations
 -----------------
@@ -521,7 +541,7 @@ Previous patched gundam.exe (accepted for upgrade):
 Stock QTIM32.DLL:
   dbbe7e208955c0173d2a41a8873d1ccdacdca96e42948f861768e1dde3afc77f
 Release QTIM32.dll proxy:
-  58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398
+  3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183
 Stock CMGR32.DLL:
   9fc00aece0c9db38b7e7001d261a060567eb035a343f4d833e58fd163e80f9e4
 Release CMGR32.dll companion proxy:

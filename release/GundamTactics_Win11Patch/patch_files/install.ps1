@@ -1,4 +1,4 @@
-﻿# v1.4.1 - install.bat / uninstall.bat から呼ばれる対話インストーラー。
+﻿# v1.4.2 - install.bat / uninstall.bat から呼ばれる対話インストーラー。
 # 実際のファイル操作は apply.ps1 / revert.ps1 が行う。96版はディスクから
 # 起動する方式なので、import96.ps1 でゲームをフォルダへコピーしてから当てる。
 param(
@@ -6,7 +6,8 @@ param(
     [string]$GameDir = "",
     [string]$DiscDir = "",
     [switch]$Yes,
-    [switch]$Elevated
+    [switch]$Elevated,
+    [switch]$ClearAppCompat
 )
 
 $ErrorActionPreference = "Stop"
@@ -216,7 +217,41 @@ function ConvertTo-QuotedArgument([string]$Value) {
     return '"' + ($Value -replace '(\\+)$', '$1$1') + '"'
 }
 
+# gundam.exe の互換性の設定(プロパティの「互換性」タブ。AppCompatFlags\Layers の値)を読む。
+# パッチ前は「Windows 95 互換」「16 ビットカラー」「管理者として実行」が必要だったので残っていることが多い。
+# 値が無ければ $null。リリーステストでは apply.ps1 と同じ代替先を読む。
+function Get-CompatLayer([string]$ExePath, [switch]$Machine) {
+    if ($Machine) {
+        if ($env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE -or $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY) { return $null }
+        $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+    } elseif ($env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE) {
+        $testPath = $env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE
+        if (-not (Test-Path -LiteralPath $testPath)) { return $null }
+        $document = ([IO.File]::ReadAllText($testPath) | ConvertFrom-Json)
+        $property = if ($document.values) { $document.values.PSObject.Properties[$ExePath] } else { $null }
+        if ($null -eq $property) { return $null }
+        return [string]$property.Value
+    } elseif ($env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY) {
+        $key = $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY
+    } else {
+        $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $key)) { return $null }
+        $property = Get-ItemProperty -LiteralPath $key -Name $ExePath -ErrorAction Stop
+        return [string]$property.$ExePath
+    } catch { return $null }
+}
+
+# apply.ps1 -RegisterAppCompat / -RunAsAdmin が書く値(状態ファイルがあるとき)。利用者が選んだものなので触らない。
+function Test-PackageCompatLayer([string]$Value) {
+    return $Value -eq "~ WIN95" -or $Value -eq "~ WIN95 RUNASADMIN"
+}
+
 function Get-FriendlyHint([string]$Message) {
+    if ($Message -match "AppCompat") {
+        return "gundam.exe の互換性の設定の扱いで中止しました。gundam.exe を右クリック →「プロパティ」→「互換性」タブでチェックをすべて外して(「全ユーザーの設定を変更」の中も)から、もう一度実行してください。"
+    }
     if ($Message -match "install path is too long") {
         return "ゲームのフォルダのパスが長すぎます。C:\GundamTactics のような短いフォルダへゲームのフォルダごと移動してから、もう一度実行してください。"
     }
@@ -262,7 +297,7 @@ $import = $null
 $createdDestination = $false
 $dir = ""
 try {
-    Write-Title "ガンダムタクティクス Windows 11 互換パッチ v1.4.1: $action"
+    Write-Title "ガンダムタクティクス Windows 11 互換パッチ v1.4.2: $action"
 
     $dir = Resolve-GameFolder
     if (-not $dir) { throw [OperationCanceledException]::new("フォルダが選ばれませんでした。") }
@@ -317,6 +352,30 @@ try {
         if ($answer -notmatch '^\s*[yYｙＹ]') { throw [OperationCanceledException]::new("中止しました。何も変更していません。") }
     }
 
+    # パッチ前の互換モード設定が残っていると、Windows 95 互換のせいで BGM が鳴らない。
+    # 外すかどうかを聞き、外すときは apply.ps1 -ClearAppCompat が元の値を保存してから消す
+    # (パッチの解除で元に戻る)。-Yes ではおすすめどおり外す。
+    $gameExe = Join-Path $dir "gundam.exe"
+    $userLayer = $null
+    if ($isInstall -and -not $Elevated) {
+        $userLayer = Get-CompatLayer $gameExe
+        # 「~ WIN95」は「互換性」タブで Windows 95 だけを選んだときの値でもある。パッチが書いた値なら
+        # 必ず gundam_win11patch.state.json があるので、それが無ければ利用者の設定として扱う。
+        $packageSidecar = Join-Path $dir "gundam_win11patch.state.json"
+        if ($userLayer -and (-not (Test-PackageCompatLayer $userLayer) -or -not (Test-Path -LiteralPath $packageSidecar))) {
+            Write-Host ""
+            Write-Host "gundam.exe に互換性の設定(プロパティの「互換性」タブ)が残っています: $userLayer" -ForegroundColor Yellow
+            Write-Host "このパッチを当てると互換モードや管理者としての実行は不要です。"
+            Write-Host "互換モード(Windows 95)のままだと BGM が鳴りません。外すことをおすすめします。"
+            Write-Host "(外した設定は、パッチを解除すると元に戻ります)"
+            if ($Yes) { $ClearAppCompat = $true }
+            else {
+                $answer = Read-Host "この互換性の設定を外しますか? (Y/N)"
+                $ClearAppCompat = $answer -match '^\s*[yYｙＹ]'
+            }
+        } else { $userLayer = $null }
+    }
+
     $writable = $true
     if ($script:discSource -and -not (Test-Path -LiteralPath $dir)) {
         try {
@@ -342,6 +401,7 @@ try {
             "-GameDir", (ConvertTo-QuotedArgument $dir)
         )
         if ($script:discSource) { $arguments += @("-DiscDir", (ConvertTo-QuotedArgument $script:discSource)) }
+        if ($ClearAppCompat) { $arguments += "-ClearAppCompat" }
         $arguments = ($arguments + "-Elevated") -join " "
         try {
             $process = Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -Verb RunAs -Wait -PassThru
@@ -349,7 +409,13 @@ try {
             throw [OperationCanceledException]::new("管理者の許可が得られなかったため中止しました。何も変更していません。")
         }
         $exitCode = $process.ExitCode
-        if ($exitCode -eq 0) { Write-Host "管理者のウィンドウで$($action)が完了しました。" -ForegroundColor Green }
+        if ($exitCode -eq 0) {
+            Write-Host "管理者のウィンドウで$($action)が完了しました。" -ForegroundColor Green
+            # 管理者のウィンドウが別のアカウントだと、その人の設定しか外れない。
+            if ($userLayer -and (Get-CompatLayer $gameExe)) {
+                Write-Host "gundam.exe の互換性の設定が残っています。gundam.exe を右クリック →「プロパティ」→「互換性」タブでチェックを外してください。" -ForegroundColor Yellow
+            }
+        }
         else { Write-Host "管理者のウィンドウで$($action)に失敗しました。そちらに表示された内容を確認してください。" -ForegroundColor Red }
         exit $exitCode
     }
@@ -358,7 +424,7 @@ try {
         if ($script:discSource) {
             $import = @(& (Join-Path $PSScriptRoot "import96.ps1") -DiscDir $script:discSource -Destination $dir)[-1]
         }
-        & (Join-Path $PSScriptRoot "apply.ps1") -InstallPath $dir
+        & (Join-Path $PSScriptRoot "apply.ps1") -InstallPath $dir -ClearAppCompat:$ClearAppCompat
     }
     else { & (Join-Path $PSScriptRoot "revert.ps1") -InstallPath $dir }
 
@@ -366,6 +432,12 @@ try {
     if ($isInstall) {
         Write-Host "完了しました。ゲームフォルダの gundam.exe をダブルクリックして起動してください。" -ForegroundColor Green
         Write-Host "(画面の色数の変更や互換モードの設定は不要です)"
+        if ($userLayer -and -not $ClearAppCompat) {
+            Write-Host "gundam.exe の互換性の設定はそのままにしました。BGM が鳴らないときは、gundam.exe を右クリック →「プロパティ」→「互換性」タブでチェックを外してください。" -ForegroundColor Yellow
+        }
+        if (Get-CompatLayer $gameExe -Machine) {
+            Write-Host "全ユーザー向けの互換性の設定も残っています。gundam.exe のプロパティ →「互換性」→「全ユーザーの設定を変更」でチェックを外してください。" -ForegroundColor Yellow
+        }
         if ($import) {
             Write-Host "ゲームのフォルダ: $dir"
             Write-Host "96版のスタートメニューのショートカットはディスクの gundam.exe を指しているので使わないでください。"

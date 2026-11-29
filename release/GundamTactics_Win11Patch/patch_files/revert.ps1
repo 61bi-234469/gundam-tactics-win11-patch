@@ -1,12 +1,13 @@
-# v1.4.1
+# v1.4.2
 param([string]$InstallPath = "")
 
 $ErrorActionPreference = "Stop"
 $ExpectedOriginalSha256 = "38bde2e4513c665d1425fd00203d0000001c5b81bc37899507b6ef7129f238d3"
 $ExpectedRuntimeSha256 = "dbbe7e208955c0173d2a41a8873d1ccdacdca96e42948f861768e1dde3afc77f"
-$ExpectedProxySha256 = "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398"
-# QTIM32.DLL proxies of v1.0.10-v1.4.0, which this revert also removes.
+$ExpectedProxySha256 = "3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183"
+# QTIM32.DLL proxies of v1.0.10-v1.4.1, which this revert also removes.
 $KnownPreviousProxySha256 = @(
+    "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398",
     "6b395c569151843f6c36965b72bfbd819804a5fe76c3e284561c13bbe8fc8520",
     "1ec86b68484f24652b4b33bb55970d08bba48dc722cc5af0e0287876b94c95a1",
     "785da89f24737fae362091ecd796a9b393218156c165e3b92e273855d95b9810",
@@ -136,8 +137,10 @@ function Restore-LayerState([string]$KeyPath, [string]$Name, $State) {
         return
     }
     if ($State.HasValue) {
-        New-Item -Path $KeyPath -Force | Out-Null
-        New-ItemProperty -Path $KeyPath -Name $Name -Value $State.Value -PropertyType String -Force | Out-Null
+        # New-Item -Force on an existing key recreates it empty and would erase the
+        # compatibility settings of every other program (fixed in v1.4.2).
+        if (-not (Test-Path -LiteralPath $KeyPath)) { New-Item -Path $KeyPath -Force | Out-Null }
+        New-ItemProperty -LiteralPath $KeyPath -Name $Name -Value $State.Value -PropertyType String -Force | Out-Null
     } elseif (Test-Path -LiteralPath $KeyPath) { Remove-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction SilentlyContinue }
 }
 
@@ -183,6 +186,15 @@ $cmgr = Join-Path $gameDir "CMGR32.dll"
 $cmgrReal = Join-Path $gameDir "CMGR32R.dll"
 $sidecar = Join-Path $gameDir "gundam_win11patch.state.json"
 $layersKey = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+# Release tests point the real-registry code at a scratch key with this variable.
+if ($env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY) {
+    $testKey = $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY
+    # No '.'/'..' segments, '/' or wildcards, so the key cannot resolve outside the scratch root.
+    if ($testKey -notlike "HKCU:\Software\GundamWin11PatchTest\*" -or $testKey -match '[/*?\[\]]' -or $testKey -match '\\\.{1,2}(\\|$)') {
+        throw "test Layers key must be under HKCU:\Software\GundamWin11PatchTest\"
+    }
+    $layersKey = $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY
+}
 if (-not (Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath $backup)) { throw "neither gundam.exe nor backup was found: $gameDir" }
 if (-not (Test-Path -LiteralPath $backup)) { throw "backup not found: $backup" }
 if ((Get-Sha256 $backup) -ne $ExpectedOriginalSha256) { throw "gundam.exe.orig is not the expected original." }
@@ -190,17 +202,21 @@ if ((Get-Sha256 $backup) -ne $ExpectedOriginalSha256) { throw "gundam.exe.orig i
 $snapshots = @((Get-FileSnapshot $exe), (Get-FileSnapshot $backup), (Get-FileSnapshot $qtim), (Get-FileSnapshot $qtimReal), (Get-FileSnapshot $cmgr), (Get-FileSnapshot $cmgrReal), (Get-FileSnapshot $sidecar))
 $layerBefore = Get-LayerState $layersKey $exe
 $layerSidecar = Read-LayerSidecar $sidecar $exe
+# The package writes gundam.exe's value only together with a sidecar, so without one
+# any value (even "~ WIN95", which the Compatibility tab also writes) belongs to the
+# user. With a sidecar, a non-package value other than the recorded pre-state was set
+# by the user after applying. Such values are left as they are and never fail the
+# revert. $layerRestore = $null means the registry is not touched.
 if ($layerSidecar) {
-    if ($layerBefore.HasValue -and -not (Test-PackageLayer $layerBefore.Value) -and
-        -not (Test-LayerStateEqual $layerBefore $layerSidecar)) {
-        throw "current AppCompat value is not package-owned; refusing to overwrite it during revert."
-    }
-    $layerRestore = $layerSidecar
+    $userLayer = $layerBefore.HasValue -and -not (Test-PackageLayer $layerBefore.Value) -and
+        -not (Test-LayerStateEqual $layerBefore $layerSidecar)
+    $layerRestore = if ($userLayer) { $null } else { $layerSidecar }
 } else {
-    if ($layerBefore.HasValue -and -not (Test-PackageLayer $layerBefore.Value)) {
-        throw "current AppCompat value has no sidecar and is not a package value; refusing to remove it."
-    }
-    $layerRestore = [pscustomobject]@{ KeyExists = $false; HasValue = $false; Value = $null }
+    $userLayer = $layerBefore.HasValue
+    $layerRestore = $null
+}
+if ($userLayer) {
+    Write-Warning "gundam.exe keeps its own compatibility setting '$($layerBefore.Value)'; revert leaves it unchanged."
 }
 $staged = @()
 $committed = $false
@@ -233,7 +249,7 @@ try {
     if ((Test-Path -LiteralPath $qtimReal)) { Remove-Item -LiteralPath $qtimReal -Force }
     if ((Test-Path -LiteralPath $cmgrReal)) { Remove-Item -LiteralPath $cmgrReal -Force }
 
-    Restore-LayerState $layersKey $exe $layerRestore
+    if ($layerRestore) { Restore-LayerState $layersKey $exe $layerRestore }
     if ((Get-Sha256 $exe) -ne $ExpectedOriginalSha256 -or (Get-Sha256 $qtim) -ne $ExpectedRuntimeSha256 -or (Get-Sha256 $cmgr) -ne $ExpectedCmgrRuntimeSha256) { throw "restore verification failed." }
     Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
     if (Test-Path -LiteralPath $sidecar) { Remove-Item -LiteralPath $sidecar -Force -ErrorAction Stop }
@@ -254,7 +270,7 @@ try {
 } catch {
     try {
         foreach ($snapshot in $snapshots) { Restore-FileSnapshot $snapshot }
-        Restore-LayerState $layersKey $exe $layerBefore
+        if ($layerRestore) { Restore-LayerState $layersKey $exe $layerBefore }
     } catch { throw "revert failed and rollback also failed: $($_.Exception.Message)" }
     throw
 } finally {

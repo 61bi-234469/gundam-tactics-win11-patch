@@ -87,6 +87,12 @@ function Assert-Exists([string]$Path, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path)) { throw "$Label is missing: $Path" }
 }
 
+# The scratch key (GUNDAM_WIN11PATCH_TEST_LAYERS_KEY) exercises the real registry code.
+function Get-TestLayersKey {
+    if ($env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY) { return $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY }
+    return "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+}
+
 function Get-LayerValue([string]$ExePath) {
     if ($env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE) {
         $path = $env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE
@@ -96,7 +102,7 @@ function Get-LayerValue([string]$ExePath) {
         if ($null -ne $property) { return [string]$property.Value }
         return $null
     }
-    $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+    $key = Get-TestLayersKey
     if (-not (Test-Path -LiteralPath $key)) { return $null }
     try {
         $property = Get-ItemProperty -LiteralPath $key -Name $ExePath -ErrorAction Stop
@@ -121,9 +127,9 @@ function Set-LayerValue([string]$ExePath, [string]$Value) {
         [IO.File]::WriteAllText($path, ($document | ConvertTo-Json -Depth 5 -Compress) + "`r`n")
         return
     }
-    $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
-    New-Item -Path $key -Force | Out-Null
-    New-ItemProperty -Path $key -Name $ExePath -Value $Value -PropertyType String -Force | Out-Null
+    $key = Get-TestLayersKey
+    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+    New-ItemProperty -LiteralPath $key -Name $ExePath -Value $Value -PropertyType String -Force | Out-Null
 }
 
 function Remove-LayerValue([string]$ExePath) {
@@ -139,7 +145,7 @@ function Remove-LayerValue([string]$ExePath) {
         }
         return
     }
-    $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+    $key = Get-TestLayersKey
     if (Test-Path -LiteralPath $key) {
         Remove-ItemProperty -LiteralPath $key -Name $ExePath -ErrorAction SilentlyContinue
     }
@@ -164,8 +170,10 @@ function New-TestCopy([string]$Name) {
     return $dir
 }
 
-function Invoke-Apply([string]$Dir, [switch]$Register, [switch]$RunAsAdmin) {
-    if ($RunAsAdmin) {
+function Invoke-Apply([string]$Dir, [switch]$Register, [switch]$RunAsAdmin, [switch]$Clear) {
+    if ($Clear) {
+        . $script:applyScript -InstallPath $Dir -ClearAppCompat
+    } elseif ($RunAsAdmin) {
         . $script:applyScript -InstallPath $Dir -RunAsAdmin
     } elseif ($Register) {
         . $script:applyScript -InstallPath $Dir -RegisterAppCompat
@@ -342,7 +350,8 @@ try {
         @{ Version = "v1.2.1"; Sha256 = "054245d7e7a66e59f60d318eff2939798c066a011ba07bc19bf0e6888703dec0" },
         @{ Version = "v1.2.2"; Sha256 = "785da89f24737fae362091ecd796a9b393218156c165e3b92e273855d95b9810" },
         @{ Version = "v1.3.0"; Sha256 = "1ec86b68484f24652b4b33bb55970d08bba48dc722cc5af0e0287876b94c95a1" },
-        @{ Version = "v1.4.0"; Sha256 = "6b395c569151843f6c36965b72bfbd819804a5fe76c3e284561c13bbe8fc8520" }
+        @{ Version = "v1.4.0"; Sha256 = "6b395c569151843f6c36965b72bfbd819804a5fe76c3e284561c13bbe8fc8520" },
+        @{ Version = "v1.4.1"; Sha256 = "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398" }
     )) {
         $label = "proxyupgrade" + ($previous.Version -replace "[^0-9]", "")
         Write-Host ("--- {0} QTIM32 proxy upgrades in place; revert removes MidiLoop copies ---" -f $previous.Version)
@@ -504,6 +513,156 @@ try {
     Assert-NotExists (Join-Path $compatUnknown "gundam.exe.orig") "AppCompat refusal backup"
     Remove-LayerValue $compatUnknownExe
 
+    # A value set on the Compatibility tab before patching (the v1.4.1 refusal case).
+    $tabLayer = "~ RUNASADMIN 16BITCOLOR WIN95"
+
+    Write-Host "--- user AppCompat value without sidecar: default apply succeeds and leaves it untouched ---"
+    $compatUser = New-TestCopy "compat_user"
+    $compatUserExe = Join-Path $compatUser "gundam.exe"
+    Remove-LayerValue $compatUserExe
+    Set-LayerValue $compatUserExe $tabLayer
+    Invoke-Apply $compatUser
+    Assert-Hash $compatUserExe $patchedSha256 "AppCompat user value patched gundam.exe"
+    Assert-Hash (Join-Path $compatUser "QTIM32.DLL") $proxySha256 "AppCompat user value proxy QTIM32.DLL"
+    Assert-LayerValue $compatUserExe $tabLayer "AppCompat user value after apply"
+    Assert-NotExists (Join-Path $compatUser "gundam_win11patch.state.json") "AppCompat user value sidecar"
+    Invoke-Apply $compatUser
+    Assert-LayerValue $compatUserExe $tabLayer "AppCompat user value after re-apply"
+    Invoke-Revert $compatUser
+    Assert-CleanRevert $compatUser "AppCompat user value final"
+    Assert-LayerValue $compatUserExe $tabLayer "AppCompat user value after revert"
+    Remove-LayerValue $compatUserExe
+
+    Write-Host "--- -ClearAppCompat: removes the user value, records it, and revert restores it ---"
+    $compatClear = New-TestCopy "compat_clear"
+    $compatClearExe = Join-Path $compatClear "gundam.exe"
+    Remove-LayerValue $compatClearExe
+    Set-LayerValue $compatClearExe $tabLayer
+    Invoke-Apply $compatClear -Clear
+    Assert-Hash $compatClearExe $patchedSha256 "AppCompat clear patched gundam.exe"
+    Assert-LayerValue $compatClearExe $null "AppCompat clear after apply"
+    $clearState = Get-Content -Raw (Join-Path $compatClear "gundam_win11patch.state.json") | ConvertFrom-Json
+    if (-not [bool]$clearState.before.hasValue -or [string]$clearState.before.value -ne $tabLayer) { throw "AppCompat clear sidecar did not record the user value" }
+    Invoke-Apply $compatClear -Clear
+    $clearState = Get-Content -Raw (Join-Path $compatClear "gundam_win11patch.state.json") | ConvertFrom-Json
+    if ([string]$clearState.before.value -ne $tabLayer) { throw "AppCompat clear re-apply replaced the recorded value" }
+    Invoke-Revert $compatClear
+    Assert-CleanRevert $compatClear "AppCompat clear final"
+    Assert-LayerValue $compatClearExe $tabLayer "AppCompat clear after revert"
+    Remove-LayerValue $compatClearExe
+
+    Write-Host "--- -ClearAppCompat with no value is a no-op without a sidecar ---"
+    $compatClearNone = New-TestCopy "compat_clear_none"
+    $compatClearNoneExe = Join-Path $compatClearNone "gundam.exe"
+    Remove-LayerValue $compatClearNoneExe
+    Invoke-Apply $compatClearNone -Clear
+    Assert-LayerValue $compatClearNoneExe $null "AppCompat clear none after apply"
+    Assert-NotExists (Join-Path $compatClearNone "gundam_win11patch.state.json") "AppCompat clear none sidecar"
+    Invoke-Revert $compatClearNone
+    Assert-CleanRevert $compatClearNone "AppCompat clear none final"
+
+    Write-Host "--- -ClearAppCompat cannot be combined with -RegisterAppCompat ---"
+    $compatBoth = New-TestCopy "compat_both"
+    $bothRefused = $false
+    # & (not dot-sourcing): a top-level dot-source would replace this script's Set-LayerValue/Remove-LayerValue helpers.
+    try { & $script:applyScript -InstallPath $compatBoth -ClearAppCompat -RegisterAppCompat } catch { $bothRefused = $true; Write-Host "expected refusal: $($_.Exception.Message)" }
+    if (-not $bothRefused) { throw "apply accepted -ClearAppCompat with -RegisterAppCompat" }
+    Assert-Hash (Join-Path $compatBoth "gundam.exe") $originalSha256 "AppCompat both refusal gundam.exe"
+    Assert-NotExists (Join-Path $compatBoth "gundam.exe.orig") "AppCompat both refusal backup"
+
+    Write-Host "--- revert keeps a user value set after a -RegisterAppCompat apply ---"
+    $compatLater = New-TestCopy "compat_later"
+    $compatLaterExe = Join-Path $compatLater "gundam.exe"
+    Remove-LayerValue $compatLaterExe
+    Invoke-Apply $compatLater -Register
+    Set-LayerValue $compatLaterExe $tabLayer
+    Invoke-Revert $compatLater
+    Assert-CleanRevert $compatLater "AppCompat later final"
+    Assert-LayerValue $compatLaterExe $tabLayer "AppCompat later after revert"
+    Remove-LayerValue $compatLaterExe
+
+    Write-Host "--- install.ps1 -Yes clears a user value; uninstall restores it ---"
+    $compatWizard = New-TestCopy "compat_wizard"
+    $compatWizardExe = Join-Path $compatWizard "gundam.exe"
+    Remove-LayerValue $compatWizardExe
+    Set-LayerValue $compatWizardExe $tabLayer
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:installScript -Mode install -GameDir $compatWizard -Yes
+    if ($LASTEXITCODE -ne 0) { throw "install.ps1 with a user AppCompat value failed ($LASTEXITCODE)" }
+    Assert-Hash $compatWizardExe $patchedSha256 "AppCompat wizard patched gundam.exe"
+    Assert-LayerValue $compatWizardExe $null "AppCompat wizard after install"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:installScript -Mode uninstall -GameDir $compatWizard -Yes
+    if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Mode uninstall with a cleared AppCompat value failed ($LASTEXITCODE)" }
+    Assert-CleanRevert $compatWizard "AppCompat wizard final"
+    Assert-LayerValue $compatWizardExe $tabLayer "AppCompat wizard after uninstall"
+    Remove-LayerValue $compatWizardExe
+
+    Write-Host "--- '~ WIN95' set on the Compatibility tab (no sidecar) is the user's: kept by apply/revert, cleared by install.ps1 ---"
+    $compatWin95 = New-TestCopy "compat_win95"
+    $compatWin95Exe = Join-Path $compatWin95 "gundam.exe"
+    Remove-LayerValue $compatWin95Exe
+    Set-LayerValue $compatWin95Exe "~ WIN95"
+    Invoke-Apply $compatWin95
+    Assert-LayerValue $compatWin95Exe "~ WIN95" "AppCompat WIN95 after apply"
+    Invoke-Revert $compatWin95
+    Assert-CleanRevert $compatWin95 "AppCompat WIN95 revert"
+    Assert-LayerValue $compatWin95Exe "~ WIN95" "AppCompat WIN95 after revert"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:installScript -Mode install -GameDir $compatWin95 -Yes
+    if ($LASTEXITCODE -ne 0) { throw "install.ps1 with a user '~ WIN95' value failed ($LASTEXITCODE)" }
+    Assert-LayerValue $compatWin95Exe $null "AppCompat WIN95 after install"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:installScript -Mode uninstall -GameDir $compatWin95 -Yes
+    if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Mode uninstall with a cleared '~ WIN95' value failed ($LASTEXITCODE)" }
+    Assert-CleanRevert $compatWin95 "AppCompat WIN95 final"
+    Assert-LayerValue $compatWin95Exe "~ WIN95" "AppCompat WIN95 after uninstall"
+    Remove-LayerValue $compatWin95Exe
+
+    Write-Host "--- the scratch-key test hook refuses paths that leave its root ---"
+    $hookCopy = New-TestCopy "compat_hook"
+    foreach ($badKey in @(
+        "HKCU:\Software\GundamWin11PatchTest\..\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
+        "HKCU:\Software\GundamWin11PatchTest\.\Layers",
+        "HKCU:\Software\GundamWin11PatchTest/../Layers",
+        "HKCU:\Software\GundamWin11PatchTest\*"
+    )) {
+        $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY = $badKey
+        $hookRefused = $false
+        try { & $script:applyScript -InstallPath $hookCopy } catch { $hookRefused = $true }
+        finally { Remove-Item Env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY -ErrorAction SilentlyContinue }
+        if (-not $hookRefused) { throw "apply accepted the test Layers key '$badKey'" }
+        Assert-Hash (Join-Path $hookCopy "gundam.exe") $originalSha256 "test hook refusal gundam.exe"
+    }
+
+    Write-Host "--- real registry (scratch key): AppCompat writes keep other programs' values ---"
+    $savedRegistryFile = $env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE
+    $scratchRoot = "HKCU:\Software\GundamWin11PatchTest"
+    try {
+        Remove-Item Env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $scratchRoot) { Remove-Item -LiteralPath $scratchRoot -Recurse -Force }
+        $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY = "$scratchRoot\Layers"
+        $otherExe = "C:\OtherGame\other.exe"
+        Set-LayerValue $otherExe "~ WIN98"
+        $compatReal = New-TestCopy "compat_real"
+        $compatRealExe = Join-Path $compatReal "gundam.exe"
+        Invoke-Apply $compatReal -Register
+        Assert-LayerValue $compatRealExe "~ WIN95" "real registry after -RegisterAppCompat"
+        Assert-LayerValue $otherExe "~ WIN98" "real registry other value after -RegisterAppCompat"
+        Invoke-Revert $compatReal
+        Assert-CleanRevert $compatReal "real registry register final"
+        Assert-LayerValue $compatRealExe $null "real registry after revert"
+        Assert-LayerValue $otherExe "~ WIN98" "real registry other value after revert"
+        Set-LayerValue $compatRealExe $tabLayer
+        Invoke-Apply $compatReal -Clear
+        Assert-LayerValue $compatRealExe $null "real registry after -ClearAppCompat"
+        Assert-LayerValue $otherExe "~ WIN98" "real registry other value after -ClearAppCompat"
+        Invoke-Revert $compatReal
+        Assert-CleanRevert $compatReal "real registry clear final"
+        Assert-LayerValue $compatRealExe $tabLayer "real registry restored user value"
+        Assert-LayerValue $otherExe "~ WIN98" "real registry other value after restore"
+    } finally {
+        Remove-Item Env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $scratchRoot) { Remove-Item -LiteralPath $scratchRoot -Recurse -Force }
+        $env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE = $savedRegistryFile
+    }
+
     Write-Host "--- injected mid-transaction failure rolls back files, registry, and sidecar ---"
     $rollback = New-TestCopy "rollback"
     $rollbackExe = Join-Path $rollback "gundam.exe"
@@ -656,11 +815,12 @@ try {
         Write-Host "--- skipped 1996 edition tests: source_iso_96\GundamTactics.iso not found ---"
     }
 
-    Write-Host "PASS: ZIP extraction, checksums, QTIM32/CMGR32 apply/revert cycle, v1.0.12/v1.0.15/v1.2.2/v1.3.0 executable upgrades, v1.0.14/v1.0.16/v1.2.0/v1.2.1/v1.2.2/v1.3.0/v1.4.0 QTIM32 and CMGR32 proxy upgrades and MidiLoop cleanup, installer (trailing-backslash path, in-game-folder auto-detect, overwritten-DLL refusal), long-path acceptance, path/non-ANSI refusal, AppCompat absent/present/refusal, rollback, and the 1996 edition disc import (copy, QuickTime expansion, re-run, save folder, conflict refusal, disc/save-folder destination refusal, injected copy/expand/move failures, rollback after apply refusal) all passed."
+    Write-Host "PASS: ZIP extraction, checksums, QTIM32/CMGR32 apply/revert cycle, v1.0.12/v1.0.15/v1.2.2/v1.3.0 executable upgrades, v1.0.14/v1.0.16/v1.2.0/v1.2.1/v1.2.2/v1.3.0/v1.4.0/v1.4.1 QTIM32 and CMGR32 proxy upgrades and MidiLoop cleanup, installer (trailing-backslash path, in-game-folder auto-detect, overwritten-DLL refusal), long-path acceptance, path/non-ANSI refusal, AppCompat absent/present/refusal/user value (incl. ~ WIN95)/clear/installer clear/real-registry scratch key and its path guard, rollback, and the 1996 edition disc import (copy, QuickTime expansion, re-run, save folder, conflict refusal, disc/save-folder destination refusal, injected copy/expand/move failures, rollback after apply refusal) all passed."
 } finally {
     Remove-Item Env:GUNDAM_WIN11PATCH_TEST_FAIL_AFTER_APP_COMPAT -ErrorAction SilentlyContinue
     Remove-Item Env:GUNDAM_WIN11PATCH_TEST_FAIL_IMPORT96 -ErrorAction SilentlyContinue
     Remove-Item Env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE -ErrorAction SilentlyContinue
+    Remove-Item Env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY -ErrorAction SilentlyContinue
     if ($script:mounted96) { Dismount-DiskImage -ImagePath (Join-Path $repoRoot "source_iso_96\GundamTactics.iso") | Out-Null }
     if (-not $KeepTestDirectory -and $testDirCreated -and (Test-Path -LiteralPath $testRoot)) {
         Remove-Item -LiteralPath $testRoot -Recurse -Force

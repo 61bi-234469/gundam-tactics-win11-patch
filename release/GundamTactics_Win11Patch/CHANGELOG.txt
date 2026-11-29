@@ -1,6 +1,26 @@
 Gundam Tactics Windows 11 compatibility patch
 CHANGELOG
 
+v1.4.2 - 2026-11-28
+--------------------
+- Fixed: applying the patch failed ("existing AppCompat value has no
+  sidecar and is not a package value") when gundam.exe still had the
+  compatibility settings the unpatched game needed (Windows 95 mode,
+  16-bit color, run as administrator), even though a normal install does
+  not write any. The installer now shows such a setting and asks whether
+  to remove it, because the Windows 95 mode keeps BGM silent; a removed
+  setting is saved and restored when the patch is reverted. If it is
+  kept, the patch is applied and the setting stays as it is. A setting
+  for all users is reported with how to clear it.
+- Fixed: reverting no longer fails on a compatibility setting the patch
+  did not make; it is left as it is.
+- Fixed: writing or restoring gundam.exe's compatibility value
+  (-RegisterAppCompat, -RunAsAdmin, and the revert after them) recreated
+  the per-user Layers registry key, erasing the compatibility settings of
+  all other programs. Only gundam.exe's value is changed now.
+- apply.ps1 and revert.ps1 accept the v1.4.1 QTIM32 proxy and upgrade or
+  remove it.
+
 v1.4.1 - 2026-10-24
 --------------------
 - Fixed: after about an hour of play (sooner with frequent battle-count

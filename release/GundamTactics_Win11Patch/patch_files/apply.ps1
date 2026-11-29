@@ -1,8 +1,9 @@
-# v1.4.1
+# v1.4.2
 param(
     [string]$InstallPath = "",
     [switch]$RegisterAppCompat,
-    [switch]$RunAsAdmin
+    [switch]$RunAsAdmin,
+    [switch]$ClearAppCompat
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,9 +24,10 @@ $KnownLegacyPatchedSha256 = @(
 # (Windows MAX_PATH, kept within QuickTime's 255-byte path strings).
 $MaxFullPathBytes = 256
 $ExpectedRuntimeSha256 = "dbbe7e208955c0173d2a41a8873d1ccdacdca96e42948f861768e1dde3afc77f"
-$ExpectedProxySha256 = "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398"
-# QTIM32.DLL proxies of v1.0.10-v1.4.0; applying over one of them upgrades it.
+$ExpectedProxySha256 = "3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183"
+# QTIM32.DLL proxies of v1.0.10-v1.4.1; applying over one of them upgrades it.
 $KnownPreviousProxySha256 = @(
+    "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398",
     "6b395c569151843f6c36965b72bfbd819804a5fe76c3e284561c13bbe8fc8520",
     "1ec86b68484f24652b4b33bb55970d08bba48dc722cc5af0e0287876b94c95a1",
     "785da89f24737fae362091ecd796a9b393218156c165e3b92e273855d95b9810",
@@ -376,9 +378,25 @@ function Restore-LayerState([string]$KeyPath, [string]$Name, $State) {
         return
     }
     if ($State.HasValue) {
-        New-Item -Path $KeyPath -Force | Out-Null
-        New-ItemProperty -Path $KeyPath -Name $Name -Value $State.Value -PropertyType String -Force | Out-Null
+        Initialize-LayerKey $KeyPath
+        New-ItemProperty -LiteralPath $KeyPath -Name $Name -Value $State.Value -PropertyType String -Force | Out-Null
     } elseif (Test-Path -LiteralPath $KeyPath) { Remove-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction SilentlyContinue }
+}
+
+# Creates the Layers key only when it is missing. New-Item -Force on an existing
+# registry key recreates it empty, which would erase the compatibility settings
+# of every other program (fixed in v1.4.2).
+function Initialize-LayerKey([string]$KeyPath) {
+    if (-not (Test-Path -LiteralPath $KeyPath)) { New-Item -Path $KeyPath -Force | Out-Null }
+}
+
+function Remove-LayerValue([string]$KeyPath, [string]$Name) {
+    if ($env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE) {
+        Restore-LayerState $KeyPath $Name ([pscustomobject]@{ KeyExists = $true; HasValue = $false; Value = $null })
+        return
+    }
+    Remove-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction Stop
+    if ((Get-LayerState $KeyPath $Name).HasValue) { throw "AppCompat value of gundam.exe could not be removed." }
 }
 
 function Set-LayerValue([string]$KeyPath, [string]$Name, [string]$Value) {
@@ -396,8 +414,8 @@ function Set-LayerValue([string]$KeyPath, [string]$Name, [string]$Value) {
         [IO.File]::WriteAllText($testPath, ($document | ConvertTo-Json -Depth 5 -Compress) + "`r`n")
         return
     }
-    New-Item -Path $KeyPath -Force | Out-Null
-    New-ItemProperty -Path $KeyPath -Name $Name -Value $Value -PropertyType String -Force | Out-Null
+    Initialize-LayerKey $KeyPath
+    New-ItemProperty -LiteralPath $KeyPath -Name $Name -Value $Value -PropertyType String -Force | Out-Null
 }
 
 function Test-PackageLayer([string]$Value) {
@@ -460,6 +478,15 @@ $proxy = Join-Path $PSScriptRoot "QTIM32.dll"
 $cmgrProxy = Join-Path $PSScriptRoot "CMGR32.dll"
 $sidecar = Join-Path $gameDir "gundam_win11patch.state.json"
 $layersKey = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+# Release tests point the real-registry code at a scratch key with this variable.
+if ($env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY) {
+    $testKey = $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY
+    # No '.'/'..' segments, '/' or wildcards, so the key cannot resolve outside the scratch root.
+    if ($testKey -notlike "HKCU:\Software\GundamWin11PatchTest\*" -or $testKey -match '[/*?\[\]]' -or $testKey -match '\\\.{1,2}(\\|$)') {
+        throw "test Layers key must be under HKCU:\Software\GundamWin11PatchTest\"
+    }
+    $layersKey = $env:GUNDAM_WIN11PATCH_TEST_LAYERS_KEY
+}
 if (-not (Test-Path -LiteralPath $exe)) { throw "gundam.exe not found: $exe" }
 if (-not (Test-Path -LiteralPath $proxy) -or (Get-Sha256 $proxy) -ne $ExpectedProxySha256) { throw "verified release proxy is missing or has the wrong hash." }
 if (-not (Test-Path -LiteralPath $cmgrProxy) -or (Get-Sha256 $cmgrProxy) -ne $ExpectedCmgrProxySha256) { throw "verified release CMGR32 proxy is missing or has the wrong hash." }
@@ -468,15 +495,27 @@ Assert-GamePathBudget $gameDir
 $snapshots = @((Get-FileSnapshot $exe), (Get-FileSnapshot $backup), (Get-FileSnapshot $qtim), (Get-FileSnapshot $qtimReal), (Get-FileSnapshot $cmgr), (Get-FileSnapshot $cmgrReal), (Get-FileSnapshot $sidecar))
 $layerBefore = Get-LayerState $layersKey $exe
 $layerSidecar = Read-LayerSidecar $sidecar $exe
-if ($layerSidecar) {
-    $currentIsPackage = -not $layerBefore.HasValue -or (Test-PackageLayer $layerBefore.Value)
-    if (-not $currentIsPackage -and -not (Test-LayerStateEqual $layerBefore $layerSidecar)) {
-        throw "existing AppCompat value is not the package value recorded by the sidecar; refusing to overwrite."
-    }
-} elseif ($layerBefore.HasValue -and -not (Test-PackageLayer $layerBefore.Value)) {
-    throw "existing AppCompat value has no sidecar and is not a package value; refusing to overwrite."
-}
 $wantsAppCompat = $RegisterAppCompat -or $RunAsAdmin
+if ($wantsAppCompat -and $ClearAppCompat) { throw "-ClearAppCompat cannot be combined with -RegisterAppCompat or -RunAsAdmin." }
+$currentIsPackage = -not $layerBefore.HasValue -or (Test-PackageLayer $layerBefore.Value)
+# A package-looking value without a sidecar was set by the user: the Compatibility tab
+# writes "~ WIN95" for Windows 95 mode alone, and the package always writes a sidecar.
+$userOwnedLayer = $layerBefore.HasValue -and (-not $currentIsPackage -or -not $layerSidecar)
+# Writing a package value must not replace a compatibility setting the user made.
+if ($wantsAppCompat -and -not $currentIsPackage) {
+    if (-not $layerSidecar) { throw "existing AppCompat value has no sidecar and is not a package value; refusing to overwrite." }
+    if (-not (Test-LayerStateEqual $layerBefore $layerSidecar)) { throw "existing AppCompat value is not the package value recorded by the sidecar; refusing to overwrite." }
+}
+# -ClearAppCompat removes the per-user compatibility setting of gundam.exe, typically
+# "~ RUNASADMIN 16BITCOLOR WIN95" left over from running the unpatched game. Under the
+# Windows 95 layer the MIDI sequencer fails to open, so BGM stays silent. The previous
+# value is saved in the sidecar (unless one already holds the earlier state) and revert
+# restores it. Without the switch the registry is not touched at all.
+$clearLayer = $ClearAppCompat -and $layerBefore.HasValue
+$touchesLayer = $wantsAppCompat -or $clearLayer
+if (-not $touchesLayer -and $userOwnedLayer) {
+    Write-Warning "gundam.exe has its own compatibility setting '$($layerBefore.Value)'. It is left unchanged, but its Windows 95 mode can keep BGM silent; clear the Compatibility tab of gundam.exe or run apply.ps1 with -ClearAppCompat."
+}
 $staged = @()
 $committed = $false
 try {
@@ -530,7 +569,7 @@ try {
     } else { throw "CMGR32.DLL/CMGR32R.DLL is not a recognized stock or proxy layout." }
 
     $sidecarStage = $null
-    if ($wantsAppCompat -and -not $layerSidecar) {
+    if ($touchesLayer -and -not $layerSidecar) {
         $sidecarBytes = New-LayerSidecarBytes $exe $layerBefore
         $sidecarHash = ([BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash($sidecarBytes))).Replace("-", "").ToLowerInvariant()
         $sidecarStage = Stage-Bytes $sidecar $sidecarBytes $sidecarHash
@@ -549,17 +588,20 @@ try {
     if ($wantsAppCompat) {
         $layer = if ($RunAsAdmin) { "~ WIN95 RUNASADMIN" } else { "~ WIN95" }
         Set-LayerValue $layersKey $exe $layer
+    } elseif ($clearLayer) {
+        Remove-LayerValue $layersKey $exe
     }
     if ($env:GUNDAM_WIN11PATCH_TEST_FAIL_AFTER_APP_COMPAT -eq "1") {
         throw "test failure injected after AppCompat commit"
     }
     $committed = $true
-    Write-Host "v1.4.1 apply committed atomically: $gameDir"
-    if ($wantsAppCompat) { Write-Host "AppCompat pre-state saved in $sidecar" }
+    Write-Host "v1.4.2 apply committed atomically: $gameDir"
+    if ($clearLayer) { Write-Host "Removed the AppCompat value '$($layerBefore.Value)' of gundam.exe; revert restores the state saved in $sidecar" }
+    elseif ($wantsAppCompat) { Write-Host "AppCompat pre-state saved in $sidecar" }
 } catch {
     try {
         foreach ($snapshot in $snapshots) { Restore-FileSnapshot $snapshot }
-        Restore-LayerState $layersKey $exe $layerBefore
+        if ($touchesLayer) { Restore-LayerState $layersKey $exe $layerBefore }
     } catch { throw "apply failed and rollback also failed: $($_.Exception.Message)" }
     throw
 } finally {
