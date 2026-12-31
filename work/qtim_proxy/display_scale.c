@@ -41,6 +41,40 @@ static int g_scale_request = SCALE_AUTO;
 static int g_filter = FILTER_AUTO;
 static int g_start_fullscreen;
 
+/* ---- DPI awareness ----
+ *
+ * The game has no manifest, so Windows used to draw its window at 96 DPI and
+ * stretch the result (blurred) on a display scaled above 100%.  While scaling
+ * is active the process is made per-monitor aware (V2) instead: every
+ * coordinate below is then in real pixels, and a multiple of the game screen
+ * is that many real pixels.  Exe Phase 8 loads the proxy before the main
+ * window is created; with an older executable the call still succeeds and the
+ * picture is sharp, but the window's title bar and menu bar stay at 96 DPI
+ * size (measured at 150%).  With [display] high_dpi=0 or a DPI override in
+ * the file's compatibility settings the window stays unaware, and all of this
+ * works on the virtual 96 DPI coordinates as before. */
+#define CTX_UNAWARE ((HANDLE)(LONG_PTR)-1)
+#define CTX_PER_MONITOR_V2 ((HANDLE)(LONG_PTR)-4)
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+#ifndef WM_GETDPISCALEDSIZE
+#define WM_GETDPISCALEDSIZE 0x02E4
+#endif
+static BOOL (WINAPI *p_SetProcessDpiAwarenessContext)(HANDLE);
+static HANDLE (WINAPI *p_SetThreadDpiAwarenessContext)(HANDLE);
+static HANDLE (WINAPI *p_GetWindowDpiAwarenessContext)(HWND);
+static BOOL (WINAPI *p_AreDpiAwarenessContextsEqual)(HANDLE, HANDLE);
+static UINT (WINAPI *p_GetDpiForWindow)(HWND);
+static BOOL (WINAPI *p_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD,
+                                                 UINT);
+static int (WINAPI *p_GetSystemMetricsForDpi)(int, UINT);
+static int g_physical;  /* the main window is in real pixels */
+static int g_dpi = 96;  /* of the main window; 96 while unaware */
+static int g_placing;   /* the proxy is placing the window itself */
+/* The client size WM_GETDPISCALEDSIZE chose for a DPI, for WM_DPICHANGED. */
+static int g_next_dpi, g_next_cw, g_next_ch, g_next_k;
+
 static volatile LONG g_failed;
 static HWND volatile g_main;
 static DWORD g_main_thread;
@@ -54,6 +88,7 @@ static CRITICAL_SECTION g_present_lock;
 static int g_lock_ready;
 static volatile LONG g_dirty;
 static volatile DWORD g_last_dirty;
+static volatile DWORD g_first_dirty; /* first draw since the last present */
 static volatile DWORD g_last_present;
 static int g_save_levels[SAVE_STACK];
 static int g_save_depth;
@@ -90,6 +125,7 @@ static volatile LONG g_foreign_draws;
  * happen on the window's thread. */
 static GtScaleModalFn g_modal_cb;
 static int g_in_modal;
+static int g_drag_active; /* the proxy's own caption drag, see below */
 
 /* Fade pacing.  FUN_004090F0 draws its 50 (51 with exe Phase 6) palette
  * steps with StretchDIBits and no wait at all, so a fade is over within a
@@ -229,6 +265,46 @@ static RECT place_in_area(RECT win, const RECT *area) {
     return win;
 }
 
+/* The client size that looks like cw x ch after the pixel density changed by
+ * num/den.  A whole multiple of the game screen stays a whole multiple (the
+ * nearest one, or with up the next one that is not smaller) so that the
+ * picture stays sharp; other sizes are scaled.  Returns the multiple or 0. */
+static int scale_client(int *cw, int *ch, int num, int den, int up) {
+    int k = *cw / GAME_W;
+    if (num <= 0 || den <= 0) return 0;
+    if (k >= 1 && *cw == GAME_W * k && *ch == GAME_H * k) {
+        /* 1% of slack: num/den may come from rounded monitor sizes */
+        k = up ? (k * num + den - 1 - den / 100) / den
+               : (k * num + den / 2) / den;
+        if (k < 1) k = 1;
+        *cw = GAME_W * k;
+        *ch = GAME_H * k;
+        return k;
+    }
+    *cw = (int)(((long long)*cw * num + den / 2) / den);
+    *ch = (int)(((long long)*ch * num + den / 2) / den);
+    return 0;
+}
+
+/* Limits a client size to what fits the work area with the given frame; a
+ * multiple (k > 0) is reduced to a multiple. */
+static void fit_client(int *cw, int *ch, int k, const RECT *work, int fw,
+                       int fh) {
+    int w = work->right - work->left, h = work->bottom - work->top;
+    if (k > 0) {
+        int fit = auto_multiple(w, h, fw, fh);
+        if (k > fit) {
+            *cw = GAME_W * fit;
+            *ch = GAME_H * fit;
+        }
+        return;
+    }
+    if (*cw > w - fw) *cw = w - fw;
+    if (*ch > h - fh) *ch = h - fh;
+    if (*cw < GAME_W) *cw = GAME_W;
+    if (*ch < GAME_H) *ch = GAME_H;
+}
+
 static int use_halftone(const RECT *dst) {
     int w = dst->right - dst->left;
     int h = dst->bottom - dst->top;
@@ -240,11 +316,14 @@ static int use_halftone(const RECT *dst) {
 static int parse_scale(const char *v);
 static RECT clamp_window_size(RECT win, const RECT *work, int fw, int fh);
 
+static int rest_selftest(void);
+
 int gt_scale_selftest(void) {
     int ok = 1;
     RECT r;
     LPARAM lp;
     r = fit_rect(1152, 832);
+    ok &= rest_selftest();
     ok &= r.left == 0 && r.top == 0 && r.right == 1152 && r.bottom == 832;
     r = fit_rect(1920, 1017); /* wide: pillarbox */
     ok &= r.bottom - r.top == 1017 && r.right - r.left == 1408 &&
@@ -291,6 +370,29 @@ int gt_scale_selftest(void) {
         ok &= w.left == 10 && w.right - w.left == GAME_W + 16 &&
               w.bottom - w.top == GAME_H + 59;
     }
+    {
+        RECT work;
+        int cw = 576, ch = 416;
+        ok &= scale_client(&cw, &ch, 144, 96, 0) == 2 && cw == 1152 &&
+              ch == 832;
+        ok &= scale_client(&cw, &ch, 96, 144, 0) == 1; /* and back */
+        ok &= scale_client(&cw, &ch, 1920, 1536, 1) == 2; /* 125%, up */
+        cw = 1152; ch = 832;
+        ok &= scale_client(&cw, &ch, 120, 96, 0) == 3; /* 2.5 */
+        ok &= scale_client(&cw, &ch, 96, 120, 0) == 2;
+        cw = 2304; ch = 1664; /* 4x at 175%: 7.0002 is 7 */
+        ok &= scale_client(&cw, &ch, 1920, 1097, 1) == 7;
+        cw = 1000; ch = 700;
+        ok &= scale_client(&cw, &ch, 192, 96, 0) == 0 && cw == 2000 &&
+              ch == 1400;
+        SetRect(&work, 0, 0, 1920, 1032);
+        cw = 1728; ch = 1248;
+        fit_client(&cw, &ch, 3, &work, 24, 88);
+        ok &= cw == 1152 && ch == 832;
+        cw = 4000; ch = 700;
+        fit_client(&cw, &ch, 0, &work, 24, 88);
+        ok &= cw == 1896 && ch == 700;
+    }
     ok &= parse_scale("1") == 1 && parse_scale("off") == SCALE_OFF &&
           parse_scale("0") == SCALE_OFF && parse_scale("auto") == SCALE_AUTO &&
           parse_scale("") == SCALE_AUTO && parse_scale("9") == SCALE_MAX;
@@ -329,6 +431,22 @@ static void stretch_to_window(HWND hwnd, HDC target, const void *bits,
     if (dc && !target) ReleaseDC(hwnd, dc);
 }
 
+/* Whether the helper thread should show the undisplayed drawing: once the
+ * game pauses in it, or when it has drawn without a pause for
+ * STALE_PRESENT_MS.  That counts from the first undisplayed draw: counted
+ * from the last present, the first draw after a quiet spell was shown at
+ * once, half finished.  The draw ticks are read before the clock so that
+ * neither lies ahead of it. */
+static int frame_due(void) {
+    DWORD last, first, now;
+    if (!g_dirty) return 0;
+    last = g_last_dirty;
+    first = g_first_dirty;
+    now = GetTickCount();
+    return (DWORD)(now - last) >= IDLE_PRESENT_MS ||
+           (DWORD)(now - first) >= STALE_PRESENT_MS;
+}
+
 static void present(HDC target) {
     HWND hwnd = g_main;
     RECT dst;
@@ -336,6 +454,12 @@ static void present(HDC target) {
     if (!hwnd || !g_shadow || !g_lock_ready) return;
     on_main = GetCurrentThreadId() == g_main_thread;
     EnterCriticalSection(&g_present_lock);
+    /* The helper: the game may have presented and begun the next frame since
+     * it looked. */
+    if (!on_main && !frame_due()) {
+        LeaveCriticalSection(&g_present_lock);
+        return;
+    }
     InterlockedExchange(&g_dirty, 0);
     g_last_present = GetTickCount();
     if (on_main) GdiFlush();
@@ -370,9 +494,14 @@ static void present(HDC target) {
     LeaveCriticalSection(&g_present_lock);
 }
 
+static LONG g_draw_count; /* draws of any kind on the game screen */
+
 static void mark_dirty_own(void) {
-    g_last_dirty = GetTickCount();
-    InterlockedExchange(&g_dirty, 1);
+    DWORD now = GetTickCount();
+    InterlockedIncrement(&g_draw_count);
+    if (!g_dirty) g_first_dirty = now;
+    g_last_dirty = now;
+    if (!InterlockedExchange(&g_dirty, 1)) g_first_dirty = now;
 }
 
 /* For draws by gundam.exe and the stock QuickTime DLL. */
@@ -402,6 +531,10 @@ static void helper_present_locked(HWND hwnd, void *bits, int from_snapshot) {
         }
         memcpy(bits, g_snap, GAME_BYTES);
     } else {
+        if (!frame_due()) { /* presented meanwhile, as in present() */
+            LeaveCriticalSection(&g_present_lock);
+            return;
+        }
         InterlockedExchange(&g_dirty, 0);
         g_last_present = GetTickCount();
         dst = g_dst;
@@ -440,7 +573,6 @@ static DWORD WINAPI present_thread(LPVOID param) {
     HeapFree(GetProcessHeap(), 0, hp);
     while (!g_stop) {
         HWND hwnd = g_main;
-        DWORD now;
         if (g_wake) WaitForSingleObject(g_wake, 4);
         else Sleep(4);
         /* A window adopted later gets its own helper. */
@@ -455,10 +587,7 @@ static DWORD WINAPI present_thread(LPVOID param) {
             helper_present(hwnd, bits, 1, gen);
             continue;
         }
-        if (!g_dirty) continue;
-        now = GetTickCount();
-        if ((DWORD)(now - g_last_dirty) >= IDLE_PRESENT_MS ||
-            (DWORD)(now - g_last_present) >= STALE_PRESENT_MS) {
+        if (frame_due()) {
             if (bits) helper_present(hwnd, bits, 0, gen);
             else present(NULL);
         }
@@ -513,15 +642,51 @@ static int window_has_menu(HWND hwnd) {
     return GetMenu(hwnd) != NULL;
 }
 
+/* The DPI the window's frame is drawn at (96 for an unaware window). */
+static int window_dpi(HWND hwnd) {
+    UINT dpi = p_GetDpiForWindow ? p_GetDpiForWindow(hwnd) : 0;
+    return dpi ? (int)dpi : 96;
+}
+
 /* Window size outside the client area for the current style and menu. */
-static void frame_extent(HWND hwnd, int *w, int *h) {
+static void frame_extent_dpi(HWND hwnd, int dpi, int *w, int *h) {
     RECT r;
+    DWORD style = (DWORD)GetWindowLongA(hwnd, GWL_STYLE);
+    DWORD ex = (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE);
+    BOOL menu = window_has_menu(hwnd);
     SetRect(&r, 0, 0, 0, 0);
-    AdjustWindowRectEx(&r, (DWORD)GetWindowLongA(hwnd, GWL_STYLE),
-                       window_has_menu(hwnd),
-                       (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
+    if (!p_AdjustWindowRectExForDpi ||
+        !p_AdjustWindowRectExForDpi(&r, style, menu, ex, (UINT)dpi))
+        AdjustWindowRectEx(&r, style, menu, ex);
     *w = r.right - r.left;
     *h = r.bottom - r.top;
+}
+
+static void frame_extent(HWND hwnd, int *w, int *h) {
+    frame_extent_dpi(hwnd, window_dpi(hwnd), w, h);
+}
+
+/* Puts the window's top-left corner at left, top with a client area of
+ * cw x ch.  Moving to a display with another DPI changes the frame, so the
+ * result is measured and corrected; the WM_DPICHANGED that such a move sends
+ * must not resize the window. */
+static void place_client(HWND hwnd, int left, int top, int cw, int ch,
+                         UINT flags) {
+    int fw, fh, i;
+    frame_extent(hwnd, &fw, &fh);
+    g_placing++;
+    for (i = 0; i < 3; i++) {
+        RECT c, w;
+        SetWindowPos(hwnd, NULL, left, top, cw + fw, ch + fh,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                         flags);
+        if (!GetClientRect(hwnd, &c) || !GetWindowRect(hwnd, &w) ||
+            c.right <= 0 || c.bottom <= 0 || (c.right == cw && c.bottom == ch))
+            break;
+        fw = (w.right - w.left) - c.right;
+        fh = (w.bottom - w.top) - c.bottom;
+    }
+    g_placing--;
 }
 
 static HMENU build_menu(void) {
@@ -632,9 +797,7 @@ static void set_multiple(HWND hwnd, int k) {
     win.bottom = win.top + GAME_H * k + fh;
     area = window_work_area(hwnd);
     win = place_in_area(win, &area);
-    SetWindowPos(hwnd, NULL, win.left, win.top, win.right - win.left,
-                 win.bottom - win.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    place_client(hwnd, win.left, win.top, GAME_W * k, GAME_H * k, 0);
     scale_log("menu\tsize=%d", k);
 }
 
@@ -699,9 +862,7 @@ static void show_menu_bar(HWND hwnd, int show) {
     win.bottom = win.top + c.bottom + fh;
     area = window_work_area(hwnd);
     win = place_in_area(win, &area);
-    SetWindowPos(hwnd, NULL, win.left, win.top, win.right - win.left,
-                 win.bottom - win.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    place_client(hwnd, win.left, win.top, c.right, c.bottom, 0);
 }
 
 /* ---- remembering the window's position and size ([window]) ----
@@ -709,7 +870,9 @@ static void show_menu_bar(HWND hwnd, int show) {
  * The INI's [window] holds the window's top-left corner (screen) and its
  * client size (so that the bar, the frame or the theme can change without
  * changing the game screen), as the window is when neither maximized,
- * minimized nor fullscreen, plus whether it was maximized.  It is written
+ * minimized nor fullscreen, plus whether it was maximized and whether these
+ * are real pixels (dpi_aware=1) or the virtual ones of an unaware window
+ * (0, and every version up to v1.4.2).  It is written
  * when it changes, never at exit: the game ends the process inside its
  * WM_DESTROY (exit(0) from FUN_0040F230), so no later hook can be counted on.
  * QTIM_DISPLAY_SCALE (a developer override) turns it off. */
@@ -736,11 +899,11 @@ static void note_normal(HWND hwnd) {
 
 /* "key=value\n..." for [window]. */
 static void format_window(char *out, size_t cap, long left, long top, int cw,
-                          int ch, int maximized) {
+                          int ch, int maximized, int physical) {
     snprintf(out, cap,
              "left=%ld\ntop=%ld\nclient_width=%d\nclient_height=%d\n"
-             "maximized=%d\n",
-             left, top, cw, ch, maximized ? 1 : 0);
+             "maximized=%d\ndpi_aware=%d\n",
+             left, top, cw, ch, maximized ? 1 : 0, physical ? 1 : 0);
 }
 
 static void save_window_state(HWND hwnd) {
@@ -756,7 +919,7 @@ static void save_window_state(HWND hwnd) {
         ? g_saved_placement.showCmd == SW_SHOWMAXIMIZED
         : IsZoomed(hwnd) != 0;
     format_window(text, sizeof(text), g_normal_win.left, g_normal_win.top,
-                  g_normal_cw, g_normal_ch, maximized);
+                  g_normal_cw, g_normal_ch, maximized, g_physical);
     if (strcmp(text, g_window_saved) == 0) return;
     /* WritePrivateProfileSection takes NUL-separated lines and replaces the
      * whole section in one write. */
@@ -814,14 +977,61 @@ static BOOL CALLBACK caption_on_monitor(HMONITOR mon, HDC dc, LPRECT r,
     return TRUE;
 }
 
+static int system_metric(int index, int dpi) {
+    return p_GetSystemMetricsForDpi ? p_GetSystemMetricsForDpi(index, (UINT)dpi)
+                                    : GetSystemMetrics(index);
+}
+
+/* The monitor nearest to r and its rectangles, r and the result both in the
+ * coordinates of the given awareness. */
+static HMONITOR monitor_in_context(HANDLE ctx, const RECT *r, HMONITOR mon,
+                                   MONITORINFO *mi) {
+    HANDLE old = p_SetThreadDpiAwarenessContext(ctx);
+    if (!old) return NULL;
+    if (r) mon = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
+    memset(mi, 0, sizeof(*mi));
+    mi->cbSize = sizeof(*mi);
+    if (!GetMonitorInfoA(mon, mi)) mon = NULL;
+    p_SetThreadDpiAwarenessContext(old);
+    return mon;
+}
+
+/* Converts a remembered placement between the virtual pixels of an unaware
+ * window and real ones.  A whole multiple does not get smaller than it looked
+ * (1x at 125% becomes 2x): the older version could only offer sizes that
+ * fitted the virtual, smaller work area.  Returns the multiple, 0 if none. */
+static int convert_window(int from_physical, long *left, long *top, int *cw,
+                          int *ch) {
+    MONITORINFO from, to;
+    HMONITOR mon;
+    RECT r;
+    int num, den;
+    if (!p_SetThreadDpiAwarenessContext) return 0;
+    SetRect(&r, (int)*left, (int)*top, (int)*left + *cw, (int)*top + *ch);
+    mon = monitor_in_context(from_physical ? CTX_PER_MONITOR_V2 : CTX_UNAWARE,
+                             &r, NULL, &from);
+    if (!mon || !monitor_in_context(from_physical ? CTX_UNAWARE
+                                                  : CTX_PER_MONITOR_V2,
+                                    NULL, mon, &to))
+        return 0;
+    num = to.rcMonitor.right - to.rcMonitor.left;
+    den = from.rcMonitor.right - from.rcMonitor.left;
+    if (num <= 0 || den <= 0 || num == den) return 0;
+    *left = to.rcMonitor.left + MulDiv((int)*left - from.rcMonitor.left, num,
+                                       den);
+    *top = to.rcMonitor.top + MulDiv((int)*top - from.rcMonitor.top, num, den);
+    return scale_client(cw, ch, num, den, !from_physical);
+}
+
 /* Puts the window where [window] says, if it says so.  Returns 0 to fall
  * back to the scale setting. */
-static int restore_window(HWND hwnd, int fw, int fh) {
+static int restore_window(HWND hwnd) {
     char v[32], text[200];
     long left, top;
-    int cw, ch, maximized;
+    int cw, ch, maximized, physical, fw, fh, k = 0;
     RECT win, work;
     MONITORINFO mi;
+    HMONITOR mon;
     CaptionCheck check;
     if (!g_remember_window || g_scale_from_env || !g_ini_path[0]) return 0;
     GetPrivateProfileStringA("window", "client_width", "", v, sizeof(v),
@@ -838,63 +1048,142 @@ static int restore_window(HWND hwnd, int fw, int fh) {
     if (!v[0]) return 0;
     top = atol(v);
     maximized = GetPrivateProfileIntA("window", "maximized", 0, g_ini_path) != 0;
+    physical = GetPrivateProfileIntA("window", "dpi_aware", 0, g_ini_path) != 0;
     if (cw <= 0 || ch <= 0 || cw > 30000 || ch > 30000 || left < -30000 ||
         left > 30000 || top < -30000 || top > 30000)
         return 0;
-    format_window(text, sizeof(text), left, top, cw, ch, maximized);
-    SetRect(&win, (int)left, (int)top, (int)left + cw + fw,
-            (int)top + ch + fh);
+    format_window(text, sizeof(text), left, top, cw, ch, maximized, physical);
+    if (physical != g_physical)
+        k = convert_window(physical, &left, &top, &cw, &ch);
+    SetRect(&win, (int)left, (int)top, (int)left + cw, (int)top + ch);
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoA(MonitorFromRect(&win, MONITOR_DEFAULTTONEAREST), &mi))
-        return 0;
+    mon = MonitorFromRect(&win, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoA(mon, &mi)) return 0;
     work = mi.rcWork;
+    if (mon != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+        /* Onto that monitor first: its DPI decides the frame. */
+        g_placing++;
+        SetWindowPos(hwnd, NULL, work.left, work.top, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                         SWP_NOOWNERZORDER);
+        g_placing--;
+    }
+    frame_extent(hwnd, &fw, &fh);
+    if (k) fit_client(&cw, &ch, k, &work, fw, fh);
+    SetRect(&win, (int)left, (int)top, (int)left + cw + fw,
+            (int)top + ch + fh);
+    /* Converting may have made it larger than it looked. */
+    if (k) win = place_in_area(win, &work);
     win = clamp_window_size(win, &work, fw, fh);
     /* The caption must be reachable: a monitor may have gone or shrunk. */
     memset(&check, 0, sizeof(check));
     SetRect(&check.band, win.left, win.top, win.right,
-            win.top + GetSystemMetrics(SM_CYCAPTION));
+            win.top + system_metric(SM_CYCAPTION, window_dpi(hwnd)));
     EnumDisplayMonitors(NULL, NULL, caption_on_monitor, (LPARAM)&check);
     if (!check.visible) win = place_in_area(win, &work);
-    SetWindowPos(hwnd, NULL, win.left, win.top, win.right - win.left,
-                 win.bottom - win.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    place_client(hwnd, win.left, win.top, win.right - win.left - fw,
+                 win.bottom - win.top - fh, SWP_FRAMECHANGED);
     note_normal(hwnd);
     lstrcpynA(g_window_saved, text, sizeof(g_window_saved));
     if (maximized) ShowWindow(hwnd, SW_MAXIMIZE);
     scale_log("window\trestored\tleft=%ld\ttop=%ld\tclient=%dx%d\tmax=%d"
-              "\tmoved=%d",
+              "\tmoved=%d\tconverted=%d",
               win.left, win.top, win.right - win.left - fw,
-              win.bottom - win.top - fh, maximized, !check.visible);
+              win.bottom - win.top - fh, maximized, !check.visible,
+              physical != g_physical);
     return 1;
 }
 
-/* Where the window opens without [window]: the scale setting, centred in
- * the work area of its monitor. */
-static void default_placement(HWND hwnd, int fw, int fh, int *k_out) {
+/* Where the window opens without [window]: the scale setting, at most the
+ * largest multiple that fits (the title bar would be off the screen
+ * otherwise), centred in the work area of its monitor. */
+static void default_placement(HWND hwnd, int *k_out) {
     RECT work = window_work_area(hwnd);
-    int k = g_scale_request > 0
-                ? g_scale_request
-                : auto_multiple(work.right - work.left, work.bottom - work.top,
-                                fw, fh);
-    int win_w = GAME_W * k + fw, win_h = GAME_H * k + fh;
-    SetWindowPos(hwnd, NULL,
-                 work.left + ((work.right - work.left) - win_w) / 2,
-                 work.top + ((work.bottom - work.top) - win_h) / 2, win_w,
-                 win_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    int fw, fh, fit, k;
+    frame_extent(hwnd, &fw, &fh);
+    fit = auto_multiple(work.right - work.left, work.bottom - work.top, fw,
+                        fh);
+    k = g_scale_request > 0 && g_scale_request < fit ? g_scale_request : fit;
+    place_client(hwnd,
+                 work.left + ((work.right - work.left) - GAME_W * k - fw) / 2,
+                 work.top + ((work.bottom - work.top) - GAME_H * k - fh) / 2,
+                 GAME_W * k, GAME_H * k, SWP_FRAMECHANGED);
     note_normal(hwnd);
     if (k_out) *k_out = k;
 }
 
+/* ---- the window's DPI changes ----
+ *
+ * It was moved to a display with another scaling, or the scaling of its
+ * display was changed.  Windows asks for the new size (WM_GETDPISCALEDSIZE)
+ * and then sends WM_DPICHANGED with where the window should go. */
+static LRESULT dpi_scaled_size(HWND hwnd, int dpi, SIZE *size) {
+    RECT c;
+    int cw, ch, fw, fh;
+    if (!size || g_placing || g_fullscreen || g_drag_active ||
+        IsZoomed(hwnd) || IsIconic(hwnd) || !GetClientRect(hwnd, &c) ||
+        c.right <= 0 || c.bottom <= 0)
+        return 0; /* the system's own proposal, not used */
+    cw = c.right;
+    ch = c.bottom;
+    /* Not limited to a work area yet: the window is still on the display it
+     * leaves.  dpi_changed knows the new one. */
+    g_next_k = scale_client(&cw, &ch, dpi, g_dpi, 0);
+    frame_extent_dpi(hwnd, dpi, &fw, &fh);
+    g_next_dpi = dpi;
+    g_next_cw = cw;
+    g_next_ch = ch;
+    size->cx = cw + fw;
+    size->cy = ch + fh;
+    return 1;
+}
+
+static void dpi_changed(HWND hwnd, int dpi, const RECT *proposed) {
+    int from = g_dpi;
+    MONITORINFO mi;
+    g_dpi = dpi;
+    scale_log("dpi\tchanged\tfrom=%d\tto=%d\tplacing=%d\tdrag=%d", from, dpi,
+              g_placing, g_drag_active);
+    /* The drag keeps the window's size until it ends (drag_end). */
+    if (g_placing || g_drag_active || IsIconic(hwnd) || !proposed) return;
+    if (g_fullscreen || IsZoomed(hwnd)) {
+        RECT r = *proposed;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (g_fullscreen &&
+            GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                            &mi))
+            r = mi.rcMonitor;
+        g_placing++;
+        SetWindowPos(hwnd, NULL, r.left, r.top, r.right - r.left,
+                     r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        g_placing--;
+        return;
+    }
+    if (g_next_dpi != dpi) return;
+    g_next_dpi = 0;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoA(MonitorFromRect(proposed, MONITOR_DEFAULTTONEAREST),
+                        &mi)) {
+        int fw, fh;
+        frame_extent_dpi(hwnd, dpi, &fw, &fh);
+        fit_client(&g_next_cw, &g_next_ch, g_next_k, &mi.rcWork, fw, fh);
+    }
+    place_client(hwnd, proposed->left, proposed->top, g_next_cw, g_next_ch, 0);
+    /* A move/size loop saves when it ends. */
+    if (!g_in_modal) save_window_state(hwnd);
+}
+
 static void reset_window(HWND hwnd) {
-    int fw, fh;
     if (g_fullscreen) return;
     /* Restoring a maximized window sends WM_SIZE, which would save the old
      * normal placement again: nothing is saved until [window] is gone. */
     g_window_resetting = 1;
     if (IsZoomed(hwnd) || IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-    frame_extent(hwnd, &fw, &fh);
-    default_placement(hwnd, fw, fh, NULL);
+    default_placement(hwnd, NULL);
     if (g_ini_path[0])
         WritePrivateProfileStringA("window", NULL, NULL, g_ini_path);
     g_window_saved[0] = '\0';
@@ -1059,10 +1348,14 @@ static void toggle_fullscreen(HWND hwnd) {
         g_fullscreen = 0;
         SetWindowLongA(hwnd, GWL_STYLE, g_saved_style);
         if (g_menu && g_menu_enabled) SetMenu(hwnd, g_menu);
+        /* Back to where it was, also when the display it leaves has another
+         * DPI. */
+        g_placing++;
         SetWindowPlacement(hwnd, &g_saved_placement);
         SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_placing--;
         save_window_state(hwnd);
     }
     scale_log("fullscreen=%d", g_fullscreen);
@@ -1080,7 +1373,6 @@ static void toggle_fullscreen(HWND hwnd) {
  * window are swallowed until the release that ends the drag has gone by, so
  * the game never sees the drag as input.  Presses the game's own loop
  * dispatches, border presses and double-clicks still use USER32's loop. */
-static int g_drag_active; /* following the cursor */
 static int g_drag_eat;    /* swallowing mouse messages until the release */
 static int g_drag_release_seen; /* the drag's button-up message went by */
 /* Started from the button state while older input of the game was queued in
@@ -1115,6 +1407,7 @@ static RECT g_press_rect, g_press_client;
 static DWORD g_press_sample_tick;
 static DWORD g_press_up_tick;   /* last sample that saw the button up */
 static DWORD g_press_down_tick; /* sample that first saw this press */
+static int g_drag_dpi, g_drag_cw, g_drag_ch; /* when the drag started */
 static DWORD g_drag_start, g_drag_end_tick;
 static unsigned g_drag_moves;
 
@@ -1137,6 +1430,39 @@ static void drag_finish_eat(void) {
     if (g_main && GetCapture() == g_main) ReleaseCapture();
 }
 
+/* A drag onto a display with another DPI moves the window at its old size
+ * (resizing it under the cursor could send it back and forth between the
+ * displays); it gets the size for the new display here, inside that
+ * display's work area. */
+static void drag_apply_dpi(HWND hwnd) {
+    RECT win, area;
+    int fw, fh, k, cw = g_drag_cw, ch = g_drag_ch;
+    int dpi = window_dpi(hwnd);
+    if (dpi == g_drag_dpi || cw <= 0 || ch <= 0 || IsIconic(hwnd) ||
+        IsZoomed(hwnd) || g_fullscreen || !GetWindowRect(hwnd, &win))
+        return;
+    k = scale_client(&cw, &ch, dpi, g_drag_dpi, 0);
+    frame_extent(hwnd, &fw, &fh);
+    area = window_work_area(hwnd);
+    fit_client(&cw, &ch, k, &area, fw, fh);
+    win.right = win.left + cw + fw;
+    win.bottom = win.top + ch + fh;
+    win = place_in_area(win, &area);
+    place_client(hwnd, win.left, win.top, cw, ch, 0);
+    scale_log("drag\tdpi\tfrom=%d\tto=%d\tclient=%dx%d", g_drag_dpi, dpi, cw,
+              ch);
+}
+
+static void drag_note_dpi(HWND hwnd) {
+    RECT c;
+    g_drag_dpi = window_dpi(hwnd);
+    g_drag_cw = g_drag_ch = 0;
+    if (GetClientRect(hwnd, &c)) {
+        g_drag_cw = c.right;
+        g_drag_ch = c.bottom;
+    }
+}
+
 static void drag_end(const char *why) {
     if (!g_drag_active) return;
     g_drag_active = 0;
@@ -1147,6 +1473,7 @@ static void drag_end(const char *why) {
     scale_log("drag\tend\tms=%lu\tmoves=%u\twhy=%s",
               (unsigned long)(g_drag_end_tick - g_drag_start), g_drag_moves,
               why);
+    if (g_main) drag_apply_dpi(g_main);
     if (g_drag_moves && g_main) save_window_state(g_main);
 }
 
@@ -1269,6 +1596,7 @@ static int drag_eat_message(UINT m, POINT pt, DWORD time) {
 
 static void drag_begin(HWND hwnd, const MSG *press) {
     GetWindowRect(hwnd, &g_drag_rect0);
+    drag_note_dpi(hwnd);
     g_drag_cursor0 = press->pt;
     g_press_on_caption = 0; /* this press is used */
     g_drag_active = 1;
@@ -1408,6 +1736,7 @@ static void drag_begin_detached(HWND hwnd) {
     /* The press came after the button was last seen up. */
     if (!band_add(&g_drag_rect0, g_drag_client0.top, g_press_up_tick, tmax))
         return;
+    drag_note_dpi(hwnd);
     g_drag_active = 1;
     g_drag_eat = 1;
     g_drag_detached = 1;
@@ -1560,17 +1889,19 @@ not_eaten:
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
-        RECT r;
-        SetRect(&r, 0, 0, GAME_W, GAME_H);
-        AdjustWindowRectEx(&r, (DWORD)GetWindowLongA(hwnd, GWL_STYLE),
-                           window_has_menu(hwnd),
-                           (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
+        int fw, fh;
+        frame_extent(hwnd, &fw, &fh);
         if (mmi && !g_fullscreen) {
-            mmi->ptMinTrackSize.x = r.right - r.left;
-            mmi->ptMinTrackSize.y = r.bottom - r.top;
+            mmi->ptMinTrackSize.x = GAME_W + fw;
+            mmi->ptMinTrackSize.y = GAME_H + fh;
         }
         return 0;
     }
+    case WM_GETDPISCALEDSIZE:
+        return dpi_scaled_size(hwnd, (int)wp, (SIZE *)lp);
+    case WM_DPICHANGED:
+        dpi_changed(hwnd, LOWORD(wp), (const RECT *)lp);
+        return 0;
     case WM_SIZE:
         /* The game only reacts to minimize (pauses BGM) and to the restore
          * that follows it (resumes BGM); every other resize is ours. */
@@ -1597,6 +1928,7 @@ not_eaten:
         return 0;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN && (lp & (1L << 29))) {
+            if (lp & (1L << 30)) return 0; /* key repeat: held down */
             drag_end("fullscreen");
             toggle_fullscreen(hwnd);
             return 0;
@@ -1691,7 +2023,6 @@ static void release_shadow(void) {
 static int setup_window(HWND hwnd) {
     HDC wdc;
     LONG style;
-    RECT frame;
     int k;
     HMODULE self = NULL;
     HANDLE thread;
@@ -1739,14 +2070,13 @@ static int setup_window(HWND hwnd) {
         }
         if (g_menu) add_system_menu_item(hwnd);
     }
-    SetRect(&frame, 0, 0, 0, 0);
-    AdjustWindowRectEx(&frame, (DWORD)style, window_has_menu(hwnd),
-                       (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
+    g_physical = p_GetWindowDpiAwarenessContext &&
+        p_AreDpiAwarenessContextsEqual &&
+        p_AreDpiAwarenessContextsEqual(p_GetWindowDpiAwarenessContext(hwnd),
+                                       CTX_PER_MONITOR_V2);
+    g_dpi = window_dpi(hwnd);
     k = 0; /* 0 in the log: placed from [window] */
-    if (!restore_window(hwnd, frame.right - frame.left,
-                        frame.bottom - frame.top))
-        default_placement(hwnd, frame.right - frame.left,
-                          frame.bottom - frame.top, &k);
+    if (!restore_window(hwnd)) default_placement(hwnd, &k);
     update_dst(hwnd);
     InvalidateRect(hwnd, NULL, FALSE);
 
@@ -1788,9 +2118,9 @@ static int setup_window(HWND hwnd) {
         }
     }
     scale_log("active\thwnd=%08X\tmultiple=%d\tclient=%dx%d\tfilter=%d"
-              "\tmenu=%d",
+              "\tmenu=%d\tdpi=%d\tdpi_aware=%d",
               (unsigned)(uintptr_t)hwnd, k, GAME_W * k, GAME_H * k, g_filter,
-              window_has_menu(hwnd));
+              window_has_menu(hwnd), g_dpi, g_physical);
     if (g_start_fullscreen) toggle_fullscreen(hwnd);
     return 1;
 }
@@ -1978,14 +2308,184 @@ static int WINAPI exe_ReleaseDC(HWND hwnd, HDC dc) {
     return x_ReleaseDC(hwnd, dc);
 }
 
+/* ---- resting in the game's waits ----
+ *
+ * The game waits by polling the queue or the clock without a pause, which
+ * keeps one processor core fully busy.  Only loops that do nothing until a
+ * message arrives or the clock advances rest here, and they are named one by
+ * one by the address of their call: the battle map (0x409CC0) runs as fast as
+ * its polls let it, so its poll in 0x4130F0 must not rest unless the window is
+ * minimized (it then loops there until it is restored).  Any input ends a
+ * rest at once.  [display] idle_rest=0 turns it off. */
+enum { REST_NONE, REST_INPUT, REST_MOVIE, REST_MINIMIZED };
+enum { REST_INPUT_MS = 8, REST_MINIMIZED_MS = 15, REST_SHORT_US = 1000 };
+typedef struct RestRange {
+    DWORD first, end; /* the function whose PeekMessageA loops these are */
+    int kind;
+} RestRange;
+static const RestRange k_rest_ranges[] = {
+    {0x402DB0, 0x403030, REST_MOVIE},     /* the opening */
+    {0x403030, 0x403640, REST_INPUT},     /* logo text, title */
+    {0x403640, 0x4039D0, REST_INPUT},     /* side selection */
+    {0x4039D0, 0x403D90, REST_MOVIE},     /* a full-screen movie */
+    {0x4061C0, 0x406CA0, REST_INPUT},     /* messages, yes/no */
+    {0x406E20, 0x406E90, REST_INPUT},     /* timed wait, click skips */
+    {0x406E90, 0x407200, REST_MOVIE},     /* the sortie movie */
+    {0x408680, 0x408DC0, REST_INPUT},
+    {0x409E10, 0x40A740, REST_INPUT},     /* mission result */
+    {0x4130F0, 0x4131B0, REST_MINIMIZED}, /* the battle map's poll */
+    {0x413250, 0x413390, REST_INPUT},     /* battle map stopped */
+    {0x414AF0, 0x415260, REST_INPUT},     /* windows of units and ships */
+    {0x416F20, 0x4177C0, REST_INPUT},
+    {0x417840, 0x4185C0, REST_INPUT},
+    {0x4185C0, 0x41D630, REST_INPUT},     /* choosing on the map */
+    {0x41DFF0, 0x41FAA0, REST_INPUT},     /* formation screens */
+    {0x426740, 0x426B40, REST_INPUT},     /* menus, save and load */
+    {0x426F10, 0x42E000, REST_INPUT},
+    {0x42FCC0, 0x430360, REST_INPUT},
+};
+/* Return addresses of the 0x40C010 calls whose loop only waits for time. */
+static const DWORD k_rest_clock_sites[] = {
+    0x40C5C1, /* wait for n ticks */
+    0x402D85, /* the logo */
+    0x406730, /* message text, between two ticks */
+    0x40DEB1, 0x40DF4D, /* briefing, 4 ticks per step */
+};
+static int g_idle_rest;    /* on, and the executable is the known one */
+static DWORD g_rest_site;  /* the last idle poll or clock read ... */
+static LONG g_rest_draws;  /* ... the draws until then ... */
+static DWORD g_rest_tick;  /* ... and its clock value (clock reads) */
+
+static int rest_kind(DWORD ret) {
+    unsigned i;
+    for (i = 0; i < sizeof(k_rest_ranges) / sizeof(k_rest_ranges[0]); i++)
+        if (ret >= k_rest_ranges[i].first && ret < k_rest_ranges[i].end)
+            return k_rest_ranges[i].kind;
+    return REST_NONE;
+}
+
+static int is_rest_clock_site(DWORD ret) {
+    unsigned i;
+    for (i = 0; i < sizeof(k_rest_clock_sites) / sizeof(DWORD); i++)
+        if (ret == k_rest_clock_sites[i]) return 1;
+    return 0;
+}
+
+static int rest_selftest(void) {
+    return rest_kind(0x40312C) == REST_INPUT &&
+           rest_kind(0x402E3E) == REST_MOVIE &&
+           rest_kind(0x41312C) == REST_MINIMIZED && /* the battle map */
+           rest_kind(0x40E336) == REST_NONE &&      /* briefing, timed */
+           rest_kind(0x40F1DA) == REST_NONE &&      /* WinMain */
+           rest_kind(0x4152A7) == REST_NONE &&
+           is_rest_clock_site(0x40C5C1) && !is_rest_clock_site(0x409D11);
+}
+
+/* The addresses above hold for the one gundam.exe both editions share. */
+static int is_known_executable(void) {
+    static const BYTE clock[] = {0xFF, 0x15, 0xBC, 0xC2, 0x44, 0x00,
+                                 0x8D, 0x04, 0x40, 0xB9, 0x64};
+    static const BYTE wait[] = {0x3B, 0xC6, 0x76, 0xF7, 0x5E, 0xC3};
+    const BYTE *base = (const BYTE *)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS32 *nt;
+    if ((DWORD)(uintptr_t)base != 0x400000) return 0;
+    nt = (const IMAGE_NT_HEADERS32 *)(base +
+        ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    return nt->OptionalHeader.SizeOfImage > 0x31000 &&
+           memcmp(base + 0xC010, clock, sizeof(clock)) == 0 &&
+           memcmp(base + 0xC5C1, wait, sizeof(wait)) == 0;
+}
+
+/* A plain 1 ms timeout can last a whole 15.6 ms timer period, hence the
+ * high-resolution timer for the short rests. */
+static int arm_short_rest(void) {
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)REST_SHORT_US * 10;
+    return g_fade_timer &&
+           SetWaitableTimer(g_fade_timer, &due, 0, NULL, NULL, FALSE);
+}
+
+/* Until a message arrives, but no longer than ms (0: a short rest). */
+static void rest_for_message(DWORD ms) {
+    int armed = !ms && arm_short_rest();
+    MsgWaitForMultipleObjectsEx(armed ? 1 : 0, armed ? &g_fade_timer : NULL,
+                                ms ? ms : armed ? 2 : 1, QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE);
+}
+
+/* The same place polled twice in a row with nothing drawn between. */
+static int is_repeated_wait(DWORD site, DWORD tick) {
+    LONG draws = g_draw_count;
+    int again = site == g_rest_site && draws == g_rest_draws &&
+                tick == g_rest_tick;
+    g_rest_site = site;
+    g_rest_draws = draws;
+    g_rest_tick = tick;
+    return again;
+}
+
+/* After a poll at ret found no message.  Returns 1 if it rested. */
+static int rest_after_poll(DWORD ret) {
+    int kind, iconic;
+    if (!g_idle_rest || !g_main || GetCurrentThreadId() != g_main_thread ||
+        g_drag_active || g_drag_eat || g_held_count)
+        return 0;
+    kind = rest_kind(ret);
+    if (kind == REST_NONE || !is_repeated_wait(ret, 0)) return 0;
+    iconic = IsIconic(g_main);
+    if (kind == REST_MINIMIZED && !iconic) return 0;
+    rest_for_message(iconic ? REST_MINIMIZED_MS
+                            : kind == REST_INPUT ? REST_INPUT_MS : 0);
+    return 1;
+}
+
+static void rest_after_clock(DWORD ret, DWORD tick) {
+    if (!g_idle_rest || !g_main || GetCurrentThreadId() != g_main_thread ||
+        g_drag_active || g_drag_eat || !is_rest_clock_site(ret))
+        return;
+    if (!is_repeated_wait(ret, tick)) return;
+    /* These waits never read the queue: input does not end the rest. */
+    if (arm_short_rest()) WaitForSingleObject(g_fade_timer, 2);
+    else Sleep(1);
+}
+
+/* The battle's movie loops (0x4244A0-0x4264B0) compose the same picture again and again until the movie's
+ * clock moves on; it follows GetTickCount, so nothing can change before the
+ * next tick (15.6 ms).  Called when the loop has just asked whether the movie
+ * is over (0x40CFF0), with the tick that answer came from: the pass is
+ * complete, and the next one starts with a fresh time.  New input ends the
+ * rest; messages already waiting do not, as these loops never read them.
+ * The other callers of 0x40CFF0 (opening, sortie) let a click skip the movie
+ * and rest at their PeekMessageA instead. */
+void gt_scale_rest_for_tick(const DWORD *ret, DWORD tick) {
+    int i;
+    /* 0x40CFF0 has pushed two arguments and two registers: its own return
+     * address is the fifth value above that of its selector call. */
+    if (!g_idle_rest || ret[0] != 0x40D00A || ret[5] < 0x4244A0 ||
+        ret[5] >= 0x4264B0 || !g_main ||
+        GetCurrentThreadId() != g_main_thread || g_drag_active || g_drag_eat)
+        return;
+    for (i = 0; i < 20 && GetTickCount() == tick; i++) {
+        int armed = arm_short_rest();
+        DWORD r = MsgWaitForMultipleObjectsEx(armed ? 1 : 0,
+                                              armed ? &g_fade_timer : NULL,
+                                              armed ? 2 : 1, QS_ALLINPUT, 0);
+        if (r != WAIT_TIMEOUT && !(armed && r == WAIT_OBJECT_0)) break;
+    }
+}
+
 /* The game's only clock read (tick/60 s helper at 0x40C010).  Its waits spin
  * on it without reading the queue, e.g. the 3 s Bandai logo before the
  * opening movie, so a caption press there used to wait for the next poll.
  * Serviced at most once per tick value (about 16 ms). */
 static DWORD WINAPI exe_GetTickCount(void) {
-    DWORD now = x_GetTickCount();
+    /* 0x40C010 pushes nothing before its call: its own return address lies
+     * right above ours. */
+    const DWORD *ret = (const DWORD *)__builtin_frame_address(0) + 1;
+    DWORD now = GetTickCount();
     service_once_per_tick(now);
-    return now;
+    if (ret[0] == 0x40C016) rest_after_clock(ret[1], now);
+    return x_GetTickCount(); /* the proxy's hook: the game's own clock base */
 }
 
 /* Scene loads (images, scenario data) read files without polling either. */
@@ -2009,6 +2509,8 @@ static BOOL WINAPI exe_PeekMessageA(LPMSG msg, HWND hwnd, UINT first,
     drag_pump();
     if (take_held_input(msg, hwnd, first, last, remove)) return TRUE;
     r = x_PeekMessageA(msg, hwnd, first, last, remove);
+    if (!r && rest_after_poll((DWORD)(uintptr_t)__builtin_return_address(0)))
+        r = x_PeekMessageA(msg, hwnd, first, last, remove);
     if (r && (remove & PM_REMOVE)) g_held_time_active = 0;
     return r;
 }
@@ -2191,6 +2693,13 @@ static BOOL WINAPI qt_PatBlt(HDC d, int x, int y, int cx, int cy, DWORD rop) {
     return r;
 }
 
+/* QuickTime converts movie sizes with the display's LOGPIXELS (72 to 96 DPI);
+ * the game screen it draws on is always the 96 DPI one of the original. */
+static int WINAPI qt_GetDeviceCaps(HDC dc, int index) {
+    if (index == LOGPIXELSX || index == LOGPIXELSY) return 96;
+    return GetDeviceCaps(dc, index);
+}
+
 static int WINAPI qt_SetDIBitsToDevice(HDC d, int x, int y, DWORD cx,
                                        DWORD cy, int sx, int sy, UINT start,
                                        UINT lines, const VOID *bits,
@@ -2316,15 +2825,25 @@ static LRESULT CALLBACK msgbox_cbt(int code, WPARAM wp, LPARAM lp) {
             lstrcmpA(cls, "#32770") == 0 &&
             GetWindowRect(g_msgbox_center, &owner) &&
             GetWindowRect(dlg, &box)) {
-            int w = box.right - box.left, h = box.bottom - box.top;
-            box.left = owner.left + ((owner.right - owner.left) - w) / 2;
-            box.top = owner.top + ((owner.bottom - owner.top) - h) / 2;
-            box.right = box.left + w;
-            box.bottom = box.top + h;
+            int pass;
             area = window_work_area(g_msgbox_center);
-            box = place_in_area(box, &area);
-            SetWindowPos(dlg, NULL, box.left, box.top, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            /* Twice when moving it to a display with another DPI resized
+             * it. */
+            for (pass = 0; pass < 2; pass++) {
+                int w = box.right - box.left, h = box.bottom - box.top;
+                RECT now;
+                box.left = owner.left + ((owner.right - owner.left) - w) / 2;
+                box.top = owner.top + ((owner.bottom - owner.top) - h) / 2;
+                box.right = box.left + w;
+                box.bottom = box.top + h;
+                box = place_in_area(box, &area);
+                SetWindowPos(dlg, NULL, box.left, box.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (!GetWindowRect(dlg, &now) ||
+                    (now.right - now.left == w && now.bottom - now.top == h))
+                    break;
+                box = now;
+            }
             scale_log("msgbox\tcentred\tat=%ld,%ld", box.left, box.top);
         }
         /* One box per call: later dialogs of that call stay as they are. */
@@ -2416,6 +2935,7 @@ static const HookSpec k_qt_hooks[] = {
     {"gdi32.dll", "PatBlt", (void *)(uintptr_t)qt_PatBlt, NULL},
     {"gdi32.dll", "SetDIBitsToDevice", (void *)(uintptr_t)qt_SetDIBitsToDevice,
      NULL},
+    {"gdi32.dll", "GetDeviceCaps", (void *)(uintptr_t)qt_GetDeviceCaps, NULL},
 };
 
 enum { HOOK_CAPACITY = 32 };
@@ -2525,6 +3045,30 @@ static void read_setting(const char *env, const char *key, const char *def,
         lstrcpynA(out, def, (int)cap);
 }
 
+/* Makes the process per-monitor DPI aware.  Fails without harm when the
+ * awareness is fixed already: the user set a DPI override for the file. */
+static void make_dpi_aware(int wanted) {
+    HMODULE user = GetModuleHandleA("user32.dll");
+    BOOL ok = FALSE;
+    DWORD err = 0;
+#define RESOLVE(name) \
+    *(FARPROC *)(void *)&p_##name = user ? GetProcAddress(user, #name) : NULL
+    RESOLVE(SetProcessDpiAwarenessContext);
+    RESOLVE(SetThreadDpiAwarenessContext);
+    RESOLVE(GetWindowDpiAwarenessContext);
+    RESOLVE(AreDpiAwarenessContextsEqual);
+    RESOLVE(GetDpiForWindow);
+    RESOLVE(AdjustWindowRectExForDpi);
+    RESOLVE(GetSystemMetricsForDpi);
+#undef RESOLVE
+    if (wanted && p_SetProcessDpiAwarenessContext) {
+        ok = p_SetProcessDpiAwarenessContext(CTX_PER_MONITOR_V2);
+        if (!ok) err = GetLastError();
+    }
+    scale_log("dpi\twanted=%d\tset=%d\terr=%lu", wanted, ok != FALSE,
+              (unsigned long)err);
+}
+
 int gt_scale_attach(const char *ini_path, HMODULE qt_module, GtScaleLogFn log) {
     char value[32];
     g_log = log;
@@ -2553,7 +3097,7 @@ int gt_scale_attach(const char *ini_path, HMODULE qt_module, GtScaleLogFn log) {
         g_fade_cave_ret = find_fade_cave_ret();
         g_fade_steps = find_fade_steps();
     }
-    if (g_fade_ms) {
+    if (g_fade_ms || g_scale_request != SCALE_OFF) { /* also for resting */
         g_fade_timer = CreateWaitableTimerExW(
             NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
             TIMER_ALL_ACCESS);
@@ -2589,11 +3133,18 @@ int gt_scale_attach(const char *ini_path, HMODULE qt_module, GtScaleLogFn log) {
         return 0;
     }
     g_hooks_active = 1;
+    read_setting("QTIM_IDLE_REST", "idle_rest", "1", ini_path, value,
+                 sizeof(value));
+    g_idle_rest = atoi(value) != 0 && is_known_executable();
+    read_setting("QTIM_HIGH_DPI", "high_dpi", "1", ini_path, value,
+                 sizeof(value));
+    make_dpi_aware(atoi(value) != 0);
     scale_log("hooked\tslots=%u\tscale=%d\tfilter=%d\tfullscreen=%d\tfade_ms=%d"
-              "\tfade_cave=%d\tfade_steps=%d", g_record_count, g_scale_request,
+              "\tfade_cave=%d\tfade_steps=%d\tidle_rest=%d", g_record_count,
+              g_scale_request,
               g_filter,
               g_start_fullscreen, g_fade_ms, g_fade_cave_ret != 0,
-              g_fade_steps);
+              g_fade_steps, g_idle_rest);
     return 1;
 }
 
@@ -2699,7 +3250,7 @@ void gt_scale_service_frame_input(void) {
                 /* Anything else in front (a click the game has not read
                  * yet, a key): move the window anyway if it is the caption
                  * (borders and the maximize button wait for the game). */
-                if (caption) {
+                if (caption && !IsZoomed(hwnd)) {
                     drag_begin_detached(hwnd);
                     drag_pump();
                 }
@@ -2723,7 +3274,10 @@ void gt_scale_service_frame_input(void) {
             scale_log("frame_input\tmsg=%04x\thit=%lu\twait_ms=%lu",
                       msg.message, (unsigned long)msg.wParam,
                       (unsigned long)(GetTickCount() - msg.time));
-        if (msg.message == WM_NCLBUTTONDOWN && msg.wParam == HTCAPTION) {
+        /* A maximized window goes to USER32's own loop below, which restores
+         * it under the cursor once it is really dragged. */
+        if (msg.message == WM_NCLBUTTONDOWN && msg.wParam == HTCAPTION &&
+            !IsZoomed(hwnd)) {
             /* Follow the cursor without blocking the game. */
             drag_begin(hwnd, &msg);
             drag_pump();

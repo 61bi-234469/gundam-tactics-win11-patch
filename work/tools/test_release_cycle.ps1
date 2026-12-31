@@ -15,7 +15,8 @@ $releaseDir = Join-Path $repoRoot "release\GundamTactics_Win11Patch"
 $checksumEntries = @("install.bat", "uninstall.bat", "README.txt", "CHANGELOG.txt", "patch_files/install.ps1", "patch_files/apply.ps1", "patch_files/revert.ps1", "patch_files/import96.ps1", "patch_files/QTIM32.dll", "patch_files/CMGR32.dll")
 $expectedEntries = @($checksumEntries + "checksums.txt")
 $originalSha256 = "38bde2e4513c665d1425fd00203d0000001c5b81bc37899507b6ef7129f238d3"
-$patchedSha256 = "77a2b963068f4a1b794bea234b737d1c28770a5615b1d788d6b77306c21771cd"
+$patchedSha256 = "385b2161c197028c039c22942c7fde4a3a7b2143ef8973cabeebc437d2d4c048"
+$phase7PatchedSha256 = "77a2b963068f4a1b794bea234b737d1c28770a5615b1d788d6b77306c21771cd"
 $phase6PatchedSha256 = "505f1e8ac4746c82045ff4901975476273915ad67477e790dc9c957543909238"
 $phase5PatchedSha256 = "607299a2cd7d5aeb1375cd838cd343cd81f9289311cea659d100c700d4035ec4"
 $phase4PatchedSha256 = "c693d60b73cbba731dbacbea255e845e97a0dae95cc80812316a5795e4f15942"
@@ -32,9 +33,18 @@ if (-not $testRoot.StartsWith($runRoot + [IO.Path]::DirectorySeparatorChar, [Str
 $shortTestRoot = $null
 if (-not (Test-Path -LiteralPath $sourceDir)) { throw "source_exe_01 not found: $sourceDir" }
 
-# Takes Phase 7 (the multi-instance check and its code cave) back out of a
-# patched executable, giving the v1.3.0 (Phase 6) bytes.
+# Takes Phase 8 (the early proxy load and its code cave) back out of a patched
+# executable, giving the v1.4.0-v1.4.2 (Phase 7) bytes.
+function Undo-Phase8([byte[]]$Data) {
+    [byte[]]$call = @(0xe8,0x35,0x09,0x00,0x00)
+    [Array]::Copy($call, 0, $Data, 0xE566, $call.Length)
+    [Array]::Clear($Data, 0x379D0, 16)
+}
+
+# Takes Phase 7 (the multi-instance check and its code cave) out as well,
+# giving the v1.3.0 (Phase 6) bytes.
 function Undo-Phase7([byte[]]$Data) {
+    Undo-Phase8 $Data
     [byte[]]$check = @(0x85,0xc0,0x74,0x22,0x6a,0x10)
     [Array]::Copy($check, 0, $Data, 0xE514, $check.Length)
     [Array]::Clear($Data, 0x378D0, 108)
@@ -277,6 +287,20 @@ try {
     Invoke-Revert $cycle
     Assert-CleanRevert $cycle "cycle final revert"
 
+    Write-Host "--- v1.4.2 install (Phase 7 executable) upgrades from gundam.exe.orig ---"
+    $upgrade142 = New-TestCopy "upgrade142"
+    $upgrade142Exe = Join-Path $upgrade142 "gundam.exe"
+    Invoke-Apply $upgrade142
+    [byte[]]$phase7Bytes = [IO.File]::ReadAllBytes($upgrade142Exe)
+    Undo-Phase8 $phase7Bytes
+    [IO.File]::WriteAllBytes($upgrade142Exe, $phase7Bytes)
+    Assert-Hash $upgrade142Exe $phase7PatchedSha256 "upgrade142 v1.4.2 gundam.exe"
+    Invoke-Apply $upgrade142
+    Assert-Hash $upgrade142Exe $patchedSha256 "upgrade142 patched gundam.exe"
+    Assert-Hash (Join-Path $upgrade142 "gundam.exe.orig") $originalSha256 "upgrade142 gundam.exe.orig"
+    Invoke-Revert $upgrade142
+    Assert-CleanRevert $upgrade142 "upgrade142 final revert"
+
     Write-Host "--- v1.3.0 install (Phase 6 executable) upgrades from gundam.exe.orig ---"
     $upgrade130 = New-TestCopy "upgrade130"
     $upgrade130Exe = Join-Path $upgrade130 "gundam.exe"
@@ -351,7 +375,8 @@ try {
         @{ Version = "v1.2.2"; Sha256 = "785da89f24737fae362091ecd796a9b393218156c165e3b92e273855d95b9810" },
         @{ Version = "v1.3.0"; Sha256 = "1ec86b68484f24652b4b33bb55970d08bba48dc722cc5af0e0287876b94c95a1" },
         @{ Version = "v1.4.0"; Sha256 = "6b395c569151843f6c36965b72bfbd819804a5fe76c3e284561c13bbe8fc8520" },
-        @{ Version = "v1.4.1"; Sha256 = "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398" }
+        @{ Version = "v1.4.1"; Sha256 = "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398" },
+        @{ Version = "v1.4.2"; Sha256 = "3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183" }
     )) {
         $label = "proxyupgrade" + ($previous.Version -replace "[^0-9]", "")
         Write-Host ("--- {0} QTIM32 proxy upgrades in place; revert removes MidiLoop copies ---" -f $previous.Version)
@@ -815,7 +840,7 @@ try {
         Write-Host "--- skipped 1996 edition tests: source_iso_96\GundamTactics.iso not found ---"
     }
 
-    Write-Host "PASS: ZIP extraction, checksums, QTIM32/CMGR32 apply/revert cycle, v1.0.12/v1.0.15/v1.2.2/v1.3.0 executable upgrades, v1.0.14/v1.0.16/v1.2.0/v1.2.1/v1.2.2/v1.3.0/v1.4.0/v1.4.1 QTIM32 and CMGR32 proxy upgrades and MidiLoop cleanup, installer (trailing-backslash path, in-game-folder auto-detect, overwritten-DLL refusal), long-path acceptance, path/non-ANSI refusal, AppCompat absent/present/refusal/user value (incl. ~ WIN95)/clear/installer clear/real-registry scratch key and its path guard, rollback, and the 1996 edition disc import (copy, QuickTime expansion, re-run, save folder, conflict refusal, disc/save-folder destination refusal, injected copy/expand/move failures, rollback after apply refusal) all passed."
+    Write-Host "PASS: ZIP extraction, checksums, QTIM32/CMGR32 apply/revert cycle, v1.0.12/v1.0.15/v1.2.2/v1.3.0 executable upgrades, v1.0.14/v1.0.16/v1.2.0/v1.2.1/v1.2.2/v1.3.0/v1.4.0/v1.4.1/v1.4.2 QTIM32 and CMGR32 proxy upgrades and MidiLoop cleanup, installer (trailing-backslash path, in-game-folder auto-detect, overwritten-DLL refusal), long-path acceptance, path/non-ANSI refusal, AppCompat absent/present/refusal/user value (incl. ~ WIN95)/clear/installer clear/real-registry scratch key and its path guard, rollback, and the 1996 edition disc import (copy, QuickTime expansion, re-run, save folder, conflict refusal, disc/save-folder destination refusal, injected copy/expand/move failures, rollback after apply refusal) all passed."
 } finally {
     Remove-Item Env:GUNDAM_WIN11PATCH_TEST_FAIL_AFTER_APP_COMPAT -ErrorAction SilentlyContinue
     Remove-Item Env:GUNDAM_WIN11PATCH_TEST_FAIL_IMPORT96 -ErrorAction SilentlyContinue

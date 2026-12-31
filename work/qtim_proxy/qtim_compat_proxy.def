@@ -34,3 +34,4 @@ EXPORTS
     proxy_ord_527 @527 NONAME
     proxy_ord_528 @528 NONAME
     proxy_ord_529 @529 NONAME
+    GtControllerPlay = GtControllerPlay@8 @600

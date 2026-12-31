@@ -1,4 +1,4 @@
-﻿# v1.4.2 - install.bat / uninstall.bat から呼ばれる対話インストーラー。
+﻿# v1.5.0 - install.bat / uninstall.bat から呼ばれる対話インストーラー。
 # 実際のファイル操作は apply.ps1 / revert.ps1 が行う。96版はディスクから
 # 起動する方式なので、import96.ps1 でゲームをフォルダへコピーしてから当てる。
 param(
@@ -238,9 +238,17 @@ function Get-CompatLayer([string]$ExePath, [switch]$Machine) {
     }
     try {
         if (-not (Test-Path -LiteralPath $key)) { return $null }
-        $property = Get-ItemProperty -LiteralPath $key -Name $ExePath -ErrorAction Stop
-        return [string]$property.$ExePath
+        # Get-ItemProperty は名前の [ ] をワイルドカードとして扱い、無い値を空文字で返すので使わない。
+        $value = (Get-Item -LiteralPath $key).GetValue($ExePath, $null)
+        if ($null -eq $value) { return $null }
+        return [string]$value
     } catch { return $null }
+}
+
+# 状態ファイルがこの gundam.exe のものか。フォルダを移動やコピーした後は前の場所の記録なので使わない。
+function Test-PackageSidecar([string]$Path, [string]$ExePath) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try { return [string]([IO.File]::ReadAllText($Path) | ConvertFrom-Json).exe -eq $ExePath } catch { return $true }
 }
 
 # apply.ps1 -RegisterAppCompat / -RunAsAdmin が書く値(状態ファイルがあるとき)。利用者が選んだものなので触らない。
@@ -249,6 +257,9 @@ function Test-PackageCompatLayer([string]$Value) {
 }
 
 function Get-FriendlyHint([string]$Message) {
+    if ($Message -match "rollback also failed") {
+        return "ゲームが起動していたら終了し、ウイルス対策ソフトなどがファイルを使っていないか確認してから、同じ操作をもう一度実行してください。それでも失敗するときは、ゲームを再インストールしてください(セーブデータは消さないでください)。"
+    }
     if ($Message -match "AppCompat") {
         return "gundam.exe の互換性の設定の扱いで中止しました。gundam.exe を右クリック →「プロパティ」→「互換性」タブでチェックをすべて外して(「全ユーザーの設定を変更」の中も)から、もう一度実行してください。"
     }
@@ -297,7 +308,7 @@ $import = $null
 $createdDestination = $false
 $dir = ""
 try {
-    Write-Title "ガンダムタクティクス Windows 11 互換パッチ v1.4.2: $action"
+    Write-Title "ガンダムタクティクス Windows 11 互換パッチ v1.5.0: $action"
 
     $dir = Resolve-GameFolder
     if (-not $dir) { throw [OperationCanceledException]::new("フォルダが選ばれませんでした。") }
@@ -360,9 +371,9 @@ try {
     if ($isInstall -and -not $Elevated) {
         $userLayer = Get-CompatLayer $gameExe
         # 「~ WIN95」は「互換性」タブで Windows 95 だけを選んだときの値でもある。パッチが書いた値なら
-        # 必ず gundam_win11patch.state.json があるので、それが無ければ利用者の設定として扱う。
+        # 必ずこの場所の gundam_win11patch.state.json があるので、それが無ければ利用者の設定として扱う。
         $packageSidecar = Join-Path $dir "gundam_win11patch.state.json"
-        if ($userLayer -and (-not (Test-PackageCompatLayer $userLayer) -or -not (Test-Path -LiteralPath $packageSidecar))) {
+        if ($userLayer -and (-not (Test-PackageCompatLayer $userLayer) -or -not (Test-PackageSidecar $packageSidecar $gameExe))) {
             Write-Host ""
             Write-Host "gundam.exe に互換性の設定(プロパティの「互換性」タブ)が残っています: $userLayer" -ForegroundColor Yellow
             Write-Host "このパッチを当てると互換モードや管理者としての実行は不要です。"
@@ -404,7 +415,8 @@ try {
         if ($ClearAppCompat) { $arguments += "-ClearAppCompat" }
         $arguments = ($arguments + "-Elevated") -join " "
         try {
-            $process = Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+            # 作業フォルダの名前に [ ] があると Start-Process が失敗するので、必ず指定する。
+            $process = Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -WorkingDirectory $env:SystemRoot -Verb RunAs -Wait -PassThru
         } catch {
             throw [OperationCanceledException]::new("管理者の許可が得られなかったため中止しました。何も変更していません。")
         }
@@ -459,6 +471,8 @@ try {
     if ($left.Count -gt 0 -or $message -match 'rollback incomplete') {
         Write-Host "$($action)に失敗しました。コピーしたファイルの一部を消せませんでした。" -ForegroundColor Red
         if ($left.Count -gt 0) { Write-Host "手で削除してください: $($left -join ', ')" -ForegroundColor Red }
+    } elseif ($message -match 'rollback also failed') {
+        Write-Host "$($action)に失敗しました。一部のファイルを元に戻せませんでした。" -ForegroundColor Red
     } else {
         Write-Host "$($action)に失敗しました。ゲームのファイルは実行前の状態のままです。" -ForegroundColor Red
     }

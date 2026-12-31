@@ -2,7 +2,7 @@
 
 The pipeline is intentionally linear and reproducible:
 
-    clean source executable -> audio/movie/display-b/path/stretch/fade/multi patches -> proxy build
+    clean source executable -> audio/movie/display-b/path/stretch/fade/multi/dpi patches -> proxy build
     -> release staging/allowlist/checksums -> deterministic ZIP -> atomic publish
     -> ZIP-extraction release-cycle test -> runtime executable update
 
@@ -33,6 +33,7 @@ EXPECTED_PHASE4_SHA256 = "c693d60b73cbba731dbacbea255e845e97a0dae95cc80812316a57
 EXPECTED_PHASE5_SHA256 = "607299a2cd7d5aeb1375cd838cd343cd81f9289311cea659d100c700d4035ec4"
 EXPECTED_PHASE6_SHA256 = "505f1e8ac4746c82045ff4901975476273915ad67477e790dc9c957543909238"
 EXPECTED_PHASE7_SHA256 = "77a2b963068f4a1b794bea234b737d1c28770a5615b1d788d6b77306c21771cd"
+EXPECTED_PHASE8_SHA256 = "385b2161c197028c039c22942c7fde4a3a7b2143ef8973cabeebc437d2d4c048"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_ROOT = REPO_ROOT / "run"
@@ -44,6 +45,7 @@ PATCH_PATH = REPO_ROOT / "work" / "exe_patches" / "patch_path_phase4.py"
 PATCH_STRETCH = REPO_ROOT / "work" / "exe_patches" / "patch_stretch_phase5.py"
 PATCH_FADE = REPO_ROOT / "work" / "exe_patches" / "patch_fade_phase6.py"
 PATCH_MULTI = REPO_ROOT / "work" / "exe_patches" / "patch_multi_phase7.py"
+PATCH_DPI = REPO_ROOT / "work" / "exe_patches" / "patch_dpi_phase8.py"
 PROXY_BUILD = REPO_ROOT / "work" / "qtim_proxy" / "build.py"
 PROXY_DLL = REPO_ROOT / "work" / "qtim_proxy" / "QTIM32.dll"
 CMGR_PROXY_DLL = REPO_ROOT / "work" / "qtim_proxy" / "CMGR32.dll"
@@ -51,10 +53,11 @@ RELEASE_PARENT = REPO_ROOT / "release"
 RELEASE_DIR = RELEASE_PARENT / "GundamTactics_Win11Patch"
 # The release version: names the ZIP and is shown by the proxy (Help >
 # バージョン情報) through GT_PATCH_VERSION.
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 RELEASE_ZIP = RELEASE_PARENT / f"GundamTactics_Win11Patch_v{VERSION}.zip"
 RELEASE_ZIP_CHECKSUMS = RELEASE_PARENT / "checksums_zip.txt"
 RELEASE_TEST = REPO_ROOT / "work" / "tools" / "test_release_cycle.ps1"
+RECOVERY_TEST = RELEASE_TEST.with_name("test_installer_recovery.ps1")
 PACKAGE_ENTRIES = (
     "install.bat",
     "uninstall.bat",
@@ -127,9 +130,10 @@ def build_executable_artifact(source: Path, expected_source: str) -> tuple[list[
         staging_root / f"{prefix}_stretch.exe",
         staging_root / f"{prefix}_fade.exe",
         staging_root / f"{prefix}_multi.exe",
+        staging_root / f"{prefix}_dpi.exe",
     ]
     (original, audio, movie, display, path_fixed, stretch_fixed, fade_fixed,
-     multi_fixed) = paths
+     multi_fixed, dpi_fixed) = paths
     try:
         shutil.copy2(source, original)
         run_patch(PATCH_AUDIO, "--input", original, "--output", audio)
@@ -163,7 +167,12 @@ def build_executable_artifact(source: Path, expected_source: str) -> tuple[list[
         print(f"[build] Phase 7 sha256={output_hash}")
         if output_hash.lower() != EXPECTED_PHASE7_SHA256:
             raise RuntimeError(f"Phase 7 output hash mismatch: {output_hash}")
-        return paths, multi_fixed, output_hash
+        run_patch(PATCH_DPI, "--source", multi_fixed, "--dest", dpi_fixed)
+        output_hash = sha256(dpi_fixed)
+        print(f"[build] Phase 8 sha256={output_hash}")
+        if output_hash.lower() != EXPECTED_PHASE8_SHA256:
+            raise RuntimeError(f"Phase 8 output hash mismatch: {output_hash}")
+        return paths, dpi_fixed, output_hash
     except Exception:
         for path in paths:
             path.unlink(missing_ok=True)
@@ -383,6 +392,20 @@ def run_release_test(zip_path: Path) -> None:
     completed = subprocess.run(command, cwd=REPO_ROOT)
     if completed.returncode != 0:
         raise RuntimeError(f"release cycle test failed ({completed.returncode})")
+    command = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(RECOVERY_TEST),
+        "-PackageDirectory",
+        str(RELEASE_DIR),
+    ]
+    print("[build]", " ".join(command), flush=True)
+    completed = subprocess.run(command, cwd=REPO_ROOT)
+    if completed.returncode != 0:
+        raise RuntimeError(f"installer recovery test failed ({completed.returncode})")
 
 
 def main() -> int:

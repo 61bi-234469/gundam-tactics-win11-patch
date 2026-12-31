@@ -1,12 +1,13 @@
-# v1.4.2
+# v1.5.0
 param([string]$InstallPath = "")
 
 $ErrorActionPreference = "Stop"
 $ExpectedOriginalSha256 = "38bde2e4513c665d1425fd00203d0000001c5b81bc37899507b6ef7129f238d3"
 $ExpectedRuntimeSha256 = "dbbe7e208955c0173d2a41a8873d1ccdacdca96e42948f861768e1dde3afc77f"
-$ExpectedProxySha256 = "3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183"
-# QTIM32.DLL proxies of v1.0.10-v1.4.1, which this revert also removes.
+$ExpectedProxySha256 = "ea718f1fcdc18809b8b1d6c1133ded99b4a241975960158642d2ba9955ef45ac"
+# QTIM32.DLL proxies of v1.0.10-v1.4.2, which this revert also removes.
 $KnownPreviousProxySha256 = @(
+    "3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183",
     "58008148b61592adbc5c53f70aefaf2ddd20e11a54a31747c1d7e8e71aab6398",
     "6b395c569151843f6c36965b72bfbd819804a5fe76c3e284561c13bbe8fc8520",
     "1ec86b68484f24652b4b33bb55970d08bba48dc722cc5af0e0287876b94c95a1",
@@ -19,8 +20,11 @@ $KnownPreviousProxySha256 = @(
     "3925975d279d553fe3418e43b2bffce2c401d3eccf46ec6bdf1fb75ea3fdfd6c"
 )
 $ExpectedCmgrRuntimeSha256 = "9fc00aece0c9db38b7e7001d261a060567eb035a343f4d833e58fd163e80f9e4"
-$KnownPreviousCmgrProxySha256 = @("db6456350aefe2e35114b183458457d88c6e7e8974f29863bd5b83b2be3a964d")
-$ExpectedCmgrProxySha256 = "89f75e4ffd35a63762e82abc1b9d026fd28af89ea00f525021e9362ae71fdf59"
+$KnownPreviousCmgrProxySha256 = @(
+    "89f75e4ffd35a63762e82abc1b9d026fd28af89ea00f525021e9362ae71fdf59",
+    "db6456350aefe2e35114b183458457d88c6e7e8974f29863bd5b83b2be3a964d"
+)
+$ExpectedCmgrProxySha256 = "4b99200a9c093696bb1e83c217c198314364a51cb526b186faef35f0b75d25a2"
 
 function Ensure-AtomicFileType {
     if (-not ([System.Management.Automation.PSTypeName]'GundamTactics.AtomicFile'.Type)) {
@@ -82,14 +86,35 @@ function Get-FileSnapshot([string]$Path) {
     return [pscustomobject]@{ Path = $Path; Exists = $false; Bytes = $null }
 }
 function Restore-FileSnapshot($Snapshot) {
+    if ($env:GUNDAM_WIN11PATCH_TEST_FAIL_ROLLBACK -and
+        [IO.Path]::GetFileName($Snapshot.Path) -ieq $env:GUNDAM_WIN11PATCH_TEST_FAIL_ROLLBACK) {
+        throw "test failure injected into the rollback"
+    }
     if ($Snapshot.Exists) {
         $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($Snapshot.Bytes)
         $expected = ([BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+        # An unchanged file needs nothing. It may be the locked file that made the
+        # run fail, which could not be replaced now either.
+        if ((Test-Path -LiteralPath $Snapshot.Path) -and (Get-Sha256 $Snapshot.Path) -eq $expected) { return }
         $temp = Stage-Bytes $Snapshot.Path $Snapshot.Bytes $expected
         try { [GundamTactics.AtomicFile]::Move($temp, $Snapshot.Path, $true) }
         finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } }
     } elseif (Test-Path -LiteralPath $Snapshot.Path) { Remove-Item -LiteralPath $Snapshot.Path -Force }
 }
+
+# Restores every file even when one of them fails, and returns the failures. A backup
+# this run created is deleted only after the file it backs up is restored: while that
+# file is still patched, the backup is the only copy of the original.
+function Restore-AllSnapshots($Snapshots, $BackupOf) {
+    $failed = @{}
+    foreach ($snapshot in @($Snapshots | Where-Object { $_.Exists }) + @($Snapshots | Where-Object { -not $_.Exists })) {
+        $owner = $BackupOf[$snapshot.Path]
+        if (-not $snapshot.Exists -and $owner -and $failed.ContainsKey($owner)) { continue }
+        try { Restore-FileSnapshot $snapshot } catch { $failed[$snapshot.Path] = $_.Exception.Message }
+    }
+    return @($failed.Keys | Sort-Object | ForEach-Object { "$_ ($($failed[$_]))" })
+}
+
 function Get-LayerState([string]$KeyPath, [string]$Name) {
     if ($env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE) {
         $testPath = $env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE
@@ -106,10 +131,11 @@ function Get-LayerState([string]$KeyPath, [string]$Name) {
     }
     $keyExists = Test-Path -LiteralPath $KeyPath
     if (-not $keyExists) { return [pscustomobject]@{ KeyExists = $false; HasValue = $false; Value = $null } }
-    try {
-        $property = Get-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction Stop
-        return [pscustomobject]@{ KeyExists = $true; HasValue = $true; Value = [string]$property.$Name }
-    } catch [System.Management.Automation.PSArgumentException] { return [pscustomobject]@{ KeyExists = $true; HasValue = $false; Value = $null } }
+    # Not Get-ItemProperty: with [ ] in the path it treats the name as a wildcard and
+    # reports a missing value as an empty one.
+    $value = (Get-Item -LiteralPath $KeyPath).GetValue($Name, $null)
+    if ($null -eq $value) { return [pscustomobject]@{ KeyExists = $true; HasValue = $false; Value = $null } }
+    return [pscustomobject]@{ KeyExists = $true; HasValue = $true; Value = [string]$value }
 }
 function Restore-LayerState([string]$KeyPath, [string]$Name, $State) {
     if ($env:GUNDAM_WIN11PATCH_TEST_REGISTRY_FILE) {
@@ -141,7 +167,10 @@ function Restore-LayerState([string]$KeyPath, [string]$Name, $State) {
         # compatibility settings of every other program (fixed in v1.4.2).
         if (-not (Test-Path -LiteralPath $KeyPath)) { New-Item -Path $KeyPath -Force | Out-Null }
         New-ItemProperty -LiteralPath $KeyPath -Name $Name -Value $State.Value -PropertyType String -Force | Out-Null
-    } elseif (Test-Path -LiteralPath $KeyPath) { Remove-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction SilentlyContinue }
+    } elseif ((Get-LayerState $KeyPath $Name).HasValue) {
+        Remove-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction Stop
+        if ((Get-LayerState $KeyPath $Name).HasValue) { throw "AppCompat value of gundam.exe could not be removed." }
+    }
 }
 
 function Test-PackageLayer([string]$Value) {
@@ -159,9 +188,15 @@ function Read-LayerSidecar([string]$Path, [string]$ExePath) {
     try {
         $document = ([IO.File]::ReadAllText($Path) | ConvertFrom-Json)
         if ([int]$document.schema -ne 1 -or
-            [string]$document.exe -ne $ExePath -or
+            -not [string]$document.exe -or
             $null -eq $document.before) {
             throw "invalid AppCompat sidecar schema or executable path"
+        }
+        # Windows keeps the setting per path, so after the game folder was moved or
+        # copied the record says nothing about this gundam.exe.
+        if ([string]$document.exe -ne $ExePath) {
+            Write-Warning "the saved compatibility setting belongs to '$($document.exe)', not to this folder; it is ignored."
+            return $null
         }
         $hasValue = [bool]$document.before.hasValue
         if ($hasValue -and $null -eq $document.before.value) {
@@ -268,11 +303,17 @@ try {
         } catch { Write-Warning "could not remove the generated MidiLoop folder: $($_.Exception.Message)" }
     }
 } catch {
-    try {
-        foreach ($snapshot in $snapshots) { Restore-FileSnapshot $snapshot }
-        if ($layerRestore) { Restore-LayerState $layersKey $exe $layerBefore }
-    } catch { throw "revert failed and rollback also failed: $($_.Exception.Message)" }
-    throw
+    $failure = $_
+    $notRestored = @()
+    if ($layerRestore) {
+        try { Restore-LayerState $layersKey $exe $layerBefore }
+        catch { $notRestored += "compatibility setting of gundam.exe ($($_.Exception.Message))" }
+    }
+    $notRestored += @(Restore-AllSnapshots $snapshots @{ $backup = $exe; $qtimReal = $qtim; $cmgrReal = $cmgr })
+    if ($notRestored.Count -gt 0) {
+        throw "revert failed and rollback also failed; not restored: $($notRestored -join '; '). Original error: $($failure.Exception.Message)"
+    }
+    throw $failure
 } finally {
     foreach ($temp in $staged) { if ($temp -and (Test-Path -LiteralPath $temp)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } }
 }

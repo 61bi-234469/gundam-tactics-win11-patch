@@ -10,9 +10,10 @@ the real component manager through `CMGR32R.dll`.
   movie pointer; its output slot is recorded pre-call, and the pending path
   from `0x2C` is associated with the concrete handle from `0x31`/`0x38`
   `arg0` only after a matching `0x02` and slot value;
-- selector `0x14` decodes the requested SMC frame using MOV `timescale` and
-  video `stts` timing;
-- selector `0x2E` returns a movable 8-bpp bottom-up DIB with the QuickTime
+- selector `0x14` returns a proxy picture handle holding the movie and the
+  requested time;
+- selector `0x2E` decodes that SMC frame using MOV `timescale` and video
+  `stts` timing, and returns a movable 8-bpp bottom-up DIB with the QuickTime
   palette;
 - selector `0x08` consumes the proxy picture handle;
 - controller clock/status selectors are handled only when an argument is the
@@ -23,23 +24,21 @@ the real component manager through `CMGR32R.dll`.
 - `0x38` and `0x2F` never start movie audio. The first controller idle
   (`0x36`) starts raw 8-bit or big-endian `twos` audio through `waveOut` in
   real time;
-- GetMoviePict-route audio is streamed from the requested movie clock only
-  when no emulated controller is active, matching v1.0.3. Each forward `0x14`
-  call queues only the newly reached PCM plus a 100 ms lookahead, equal
-  timestamps queue nothing, and rewind/`0x31` resets the queue. A controller
-  movie's real-time waveOut stream is not reset from inside `0x14`. `0x31`
-  rewinds the active audio position without changing the audio mode.
-  `audio_mode(handle, realtime|picture, reason)` and
-  `audio_stream(time, bytes)` are traceable.
+- `0x14` never touches the sound: every movie the game opens gets a
+  controller, whose first `0x36` starts it, and `0x31` restarts it. (Until
+  v1.4.2 a second, picture-timed sound path existed for movies without a
+  controller; the game has none.)
 
 For SMC movies that use the controller path (for example
 `Movie\\CRUISE\\PEGS.MOV`), the proxy additionally handles:
 
 - primary selector `0x38`: returns a fake controller in EAX, which the game
-  then stores through its normal output pointer; it does not start audio;
+  then stores through its normal output pointer; it does not start audio.
+  The second argument is the movie's RECT, and the picture fills it (576x384
+  for the 288x192 sortie movies, so the place name below them stays visible;
+  576x416 when the RECT is unusable);
 - selector `0x32`: records the controller port Rect and HWND/HDC;
-- selector `0x36`: on the first call starts real-time audio unless the movie
-  has already switched to picture-time audio, advances a `GetTickCount`-based
+- selector `0x36`: on the first call starts real-time audio, advances a `GetTickCount`-based
   movie clock, decodes the SMC frame, and draws it with `StretchDIBits` into
   the recorded port (v1.2.1: after leaving `g_state_lock`, from a copy of the
   DIB, and only when the frame, port or HWND/HDC changed, the game or the
@@ -65,9 +64,14 @@ Controller diagnostics are written as `controller_emulated`,
 `controller_frame`, `controller_done` in `qtim_compat_trace.log`; secondary
 dispatcher calls are additionally recorded in `cmgr_compat_trace.log`.
 Any selector whose arguments contain an active or retired fake controller is
-handled locally. A movie pointer, including one numerically reused by
+handled locally. `MCDoAction(controller, mcActionPlay, rate)` (CMGR selector
+`0x01`, action 8), which the game sends when it is minimized (rate 0) and
+restored (`0x10000`), is forwarded to QTIM32's export `GtControllerPlay`: it
+stops and restarts the movie's picture, sound and shared clock (trace
+`controller_play`). A movie pointer, including one numerically reused by
 QuickTime, is never sufficient to trigger the guard. Unknown fake-controller
-selectors are recorded as `controller_unhandled` and return zero; retired
+selectors are recorded as `controller_unhandled` (except the constant
+`mcActionIdle`) and return zero; retired
 controller handles remain tombstones, while their movie binding is removed on
 movie remap, `DisposeMovie`, and `CloseMovieFile`. Fake controller values have
 low 16 bits `0xFFFF`, so the original Component Manager index/count check
@@ -87,16 +91,17 @@ rendered by the original QuickTime, kept as a private archive outside this
 repository) and passed 216/216 frames across five SMC movies.
 
 The three `cvid` movies remain on the original QuickTime controller path;
-native Cinepak decoding is not included in this phase. If a proxy-side cache
-lookup is ever reached and misses, the proxy logs the miss and returns a black
-8-bpp DIB so game progress is preferred over a QuickTime 2.x revival.
+native Cinepak decoding is not included. If `0x2E` is ever asked for a picture
+of a movie the proxy does not decode, it returns a black 8-bpp DIB so game
+progress is preferred over a QuickTime 2.x revival.
 
 Tracing is off by default. Enable it only for diagnosis with the
 `QTIM_COMPAT_TRACE=1` environment variable, or with `qtim_compat.ini` in the
 game folder containing `[trace]` and `enabled=1`. The proxy resolves the INI
 to the directory containing its own DLL (normally the game folder), with the
 absolute current directory as a fallback; the environment variable takes
-precedence when it is set.
+precedence when it is set. Each trace log ends with `trace_log_full` once it
+reaches 100 MB.
 
 For the controller/movie lifetime regression test, set
 `QTIM_COMPAT_SELFTEST=1` before starting the game. Both proxies then log
@@ -105,7 +110,8 @@ For the controller/movie lifetime regression test, set
 fake-controller `0x07` absorption, and forwarding of a live `0x36` call.
 QTIM32 also logs `modal_pause_selftest=PASS`: a 150 ms move/size loop must
 pause the movie's waveOut stream and push its controller and the shared
-clock back by the loop's length.
+clock back by the loop's length. `controller_pause_selftest=PASS`: the same
+for `GtControllerPlay` with rate 0 and then 1.
 
 For Phase 3 display diagnosis, set QTIM_GDI_TRACE=1 before starting the
 game. The proxy then observes the main executable's imported GDI calls
@@ -170,7 +176,7 @@ Presses are never held: their release would then be scanned without the
 capture the press sets and arrive as `WM_NCLBUTTONUP`. The music
 switch between scenes is covered too: Windows 11's `mciseq.dll` waits for
 its stream thread with `Sleep(4)` polls during `MCI_OPEN`/`MCI_CLOSE`
-(0.7-0.8 s each), and its `Sleep` import (hooked in each load of
+(0.7-0.9 s for each open), and its `Sleep` import (hooked in each load of
 `mciseq.dll`, see the MIDI restart below) services presses before each poll on
 the game's thread (trace `frame_input msg=... wait_ms=...`).
 During the runtime's initialisation (0x39) its `midiOutOpen`,
@@ -287,7 +293,8 @@ bring a hidden bar back. Choices are written to the INI's `[display]`
 Files the write goes to the user's VirtualStore and is read back from there.
 A failed write keeps the choice for the run and says so in the title bar for
 2.5 s (trace `menu saved` / `menu save_failed`). `scale=1` is the original
-size with scaling on (resizable, menu bar); `off` (or `0`) is still off. The game has no menu and handles no
+size with scaling on (resizable, menu bar); `off` (or `0`) is still off. A
+`scale` that does not fit the work area opens at the largest one that does. The game has no menu and handles no
 `WM_COMMAND`, so the commands (`0x4700`-`0x47FF`) are taken by the subclass;
 it swallows `WM_SYSCHAR`, so the labels have no mnemonics, and
 `SC_KEYMENU` from Alt alone or F10 is dropped so that the arrow keys stay
@@ -313,6 +320,18 @@ are logged as `menu_press age=... service=...`. Measured: the opening (stock
 cvid) keeps playing while the menu is open; battle cut-ins (`BOMB.mov` and
 the like, composited by the game) pause with their sound and resume in step,
 as for a border drag.
+DPI: while scaling is on, `gt_scale_attach` makes the process per-monitor
+aware V2 (`[display] high_dpi=0` / `QTIM_HIGH_DPI=0` leaves it unaware, as does
+`scale=off`; a DPI override in the exe's compatibility settings wins; trace
+`dpi wanted= set= err=`). Everything is then in real pixels. exe Phase 8 loads
+the proxy before the main window is created; without it the picture is sharp
+but the title bar and menu bar keep their 96 DPI size. A change of the window's
+DPI keeps whole multiples whole (`scale_client`); a drag by the proxy keeps the
+size until it ends (`drag_apply_dpi`). QuickTime converts movie sizes with
+LOGPIXELS, so its GetDeviceCaps always gets 96. Changing the scaling of the
+display while the game runs makes the game itself announce that it will close
+(as it always did), so nothing is done about the shell resizing the window then.
+
 Window position and size: the INI's `[window]` (`left`, `top` of the window
 in screen coordinates, `client_width`, `client_height`, `maximized`) is
 written with `WritePrivateProfileSectionA` whenever it changes (end of a
@@ -366,15 +385,22 @@ The game accepts input only when `GetMessageTime()` is strictly newer than
 the last stamp it stored, and WM_MOUSEMOVE also updates that stamp, so a
 click in the same GetTickCount tick as a mouse move was dropped. The proxy
 hooks the main executable's `user32.dll` `PeekMessageA`, `GetMessageA` and
-`GetMessageTime` IAT entries (all or none). For each retrieved message it
+`GetMessageTime` IAT entries, and `kernel32.dll` `GetTickCount` (all or none). For each retrieved message it
 reports the real time, except that key/button messages (not WM_MOUSEMOVE)
 whose time is not newer than the last reported time (within 100 ms) are
 reported as last + 1 ms. `GetMessageTime` returns that value while the
 thread's real message time still matches the last retrieved message. On by
-default (`input_fix=on hooks=3` in the trace); `QTIM_INPUT_FIX=0` or
+default (`input_fix=on hooks=4 clock_base=N` in the trace); `QTIM_INPUT_FIX=0` or
 `[input] click_fix=0` disables it. `work/tools/click_gate_test` reproduces
 the game's gate (`--synth N`, optionally `--proxy QTIM32.DLL` run from the
 game folder).
+
+The same hooks take a common base off both clocks. The game's clock is
+`GetTickCount() * 6 / 100` in 32 bits, which falls back to 0 every 8.28 days
+of Windows uptime, and a timed wait that spans that moment never ends; its
+message times are compared signed, so input fails past 24.86 days. The base is
+a multiple of 2^28 ms (3.1 days) fixed at the start, 0 when Windows has been up
+for less, so a session has at least 5 days to the first limit.
 
 Startup timing (off by default): `[diag] startup=1` (or
 `QTIM_DIAG_STARTUP=1`) appends to `qtim_startup.log` next to the INI the
@@ -422,12 +448,6 @@ forwarding and logging, but is not evidence that the game's BGM path reached
 MCI; actual BGM `MCI_OPEN`/`PLAY`/`STATUS` collection remains user-side when
 the game is advanced past the title screen.
 
-For the A/B display candidate, set QTIM_GDI_FIX=bmi_negative or flip_rows.
-The optional QTIM_GDI_FIX_CALLERS value selects return VAs, for example
-00409289 or 00407392,00409289. If it is omitted, both known callers are
-selected. Unknown or malformed values are ignored; the selected caller mask
-is recorded in qtim_gdi_trace.log.
-
 The accepted Phase 3 executable fix is part b only. `patch_display_phase3.py`
 defaults to `--part b`; part a is retained only for an explicit diagnostic
 `--part a` invocation and is not accepted for release because it reverses the
@@ -451,8 +471,26 @@ that rewind (and the rewind in its `MCI_RESUME` fallback) with a close and a
 reopen of the same file. If the device ID changes, the game's ID is translated
 until the game closes it. `mciseq.dll` waits for its stream thread with
 `Sleep(4)` polls, which made a reopen take 0.7 s in the game. The proxy hooks
-its `Sleep` import, and only while it is reopening does `Sleep(4)` become
-`Sleep(0)`; the reopen then takes about 1-2 ms. `mciseq.dll` must not be kept
+its `Sleep` import; while it reopens, and in the opens and closes of a switch
+from one song to another, `Sleep(4)` only yields the processor (for at most
+50 ms per call). The reopen then takes about 1-2 ms.
+
+Pause between two songs: when the battle's START or STOP switches the music
+(`FUN_004215A0`), the game opens, plays and closes `Gmsys_on.mid`, closes the
+old song and opens the new one. It has no wait of its own there; the pause was
+the time these calls take. The proxy makes them fast and waits itself, the
+game's thread standing still as before: `[audio] song_tail_ms`
+(`QTIM_SONG_TAIL_MS`, default 700) is how long the old song is heard after the
+click, `song_gap_ms` (`QTIM_SONG_GAP_MS`, default 1250) the silence before the
+new one; both 0-5000, and never shorter than the calls themselves (about 0.13
+and 0.2 s). The defaults are those of the PC version in a video of 2018 (six
+STARTs and STOPs: 0.69-0.80 s, 1.23-1.27 s). v1.4.2 and Windows 11 on its own
+take about the same; the Pippin version switches without a pause. Measured at
+the output with the defaults: 1.21-1.27 s of silence. A song that starts when
+none is playing keeps the sequencer's own pace. This needs
+`midi_restart_reopen`. Trace: `midi_switch` for each open and close.
+
+`mciseq.dll` must not be kept
 loaded (v1.3.0 and v1.4.0 did): on Windows 11 every sequencer that played and
 is then closed leaves an entry of its 500-entry list table in use, and only
 unloading the DLL (when the last sequencer closes) clears it, so a kept DLL
@@ -464,6 +502,29 @@ Without that hook it does not reopen. `[audio] midi_restart_reopen=0`
 (`QTIM_MIDI_RESTART_REOPEN=0`) turns it off; it also needs `midi_loop_fix`.
 Trace: `midi_restart dev=... real=old->new ... total_ms=...`. Details:
 `work/tools/MIDI_LOOP_INVESTIGATION.md`.
+
+Resume after minimizing: the game pauses the song when it is minimized. On
+Windows 11 `MCI_PAUSE` closes the MIDI output, `MCI_RESUME` is rejected, and a
+plain `MCI_PLAY` sends only the coming notes to a newly opened output, so
+v1.0.15 to v1.4.2 went on with every channel as a default piano at the default
+volume. The proxy now plays with `MCI_FROM` at the paused position (rounded
+down to a sixteenth note): the sequencer then sends the programs, controllers
+and pitch bends valid there first. Checked against the files of five songs
+(238 of 239 values equal; in M05GM one pitch bend stays 0.2 semitones off
+until the channel's next bend) and in the game (`midi_resume ... from=1`).
+
+Resting in the game's waits (`display_scale.c`): the game waits by polling
+`PeekMessageA` or `GetTickCount` without a pause and so kept one processor
+core busy in every scene. At named call sites, and only after two polls in a
+row with nothing drawn between, the hook waits for a message or 8 ms (1 ms in
+the opening and sortie movies, 15 ms while minimized). At the end of each pass
+of a battle movie loop it waits until `GetTickCount` moves on, since the movie's
+clock follows it and nothing else changes. The battle map is not slowed: its
+speed depends on how often it polls. The call sites are only used with the
+known `gundam.exe`. `[display] idle_rest=0` (`QTIM_IDLE_REST=0`) turns it off;
+with `scale=off` nothing rests. In percent of one core, before and after:
+title 97/1, side selection 96/0, opening movie 99/3-9, battle movies 94/0-9,
+minimized 99/1.
 
 Deployment backs up both stock DLLs as `QTIM32R.DLL` and `CMGR32R.DLL` and
 restores both with `deploy.py --undeploy`.

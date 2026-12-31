@@ -175,8 +175,16 @@ static const char k_ini_template[] =
     ";fade_ms=50\r\n"
     "; メニューバー: 1 (表示) / 0 (隠す。タイトルバーの右クリックで戻せます)\r\n"
     ";menu=1\r\n"
+    "; 表示スケールが 100% より大きい画面でぼやけないようにする: 1 / 0 (0 で以前と同じ、Windows による拡大)\r\n"
+    ";high_dpi=1\r\n"
     "; ウィンドウの位置と大きさを記憶する: 1 / 0 (記憶は下の [window] に書かれます)\r\n"
     ";remember_window=1\r\n"
+    "\r\n"
+    "[audio]\r\n"
+    "; BGM が別の曲に替わるときの間 (ミリ秒、0〜5000。戦闘の START / STOP など)\r\n"
+    "; song_gap_ms: 曲と曲の間の無音 / song_tail_ms: 押してから前の曲が止まるまで\r\n"
+    ";song_gap_ms=1250\r\n"
+    ";song_tail_ms=700\r\n"
     "\r\n"
     "[game]\r\n"
     "; ゲームの同時起動: 0 (原作どおり 1 つだけ) / 1 (許可する。セーブデータは共通です)\r\n"
@@ -573,7 +581,16 @@ static DWORD WINAPI about_thread(LPVOID param) {
     MSG msg;
     HWND hwnd;
     int x, y;
+    HMODULE user = GetModuleHandleW(L"user32.dll");
+    HANDLE (WINAPI *set_context)(HANDLE) = NULL;
 
+    /* This window is laid out for 96 DPI: on a scaled display Windows
+     * enlarges it, drawing the text at full resolution (unaware, GDI
+     * scaled).  Only this thread's windows are concerned. */
+    if (user)
+        *(FARPROC *)(void *)&set_context =
+            GetProcAddress(user, "SetThreadDpiAwarenessContext");
+    if (set_context) set_context((HANDLE)(LONG_PTR)-5);
     about_fonts();
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = about_proc;

@@ -37,7 +37,6 @@ const uint8_t *movdec_frame_index(MovDecoder *movie, uint32_t index,
                                    uint32_t *frame_index);
 uint32_t movdec_frame_index_for_time(const MovDecoder *movie,
                                      int32_t movie_time);
-size_t movdec_video_bytes(const MovDecoder *movie);
 const uint8_t *movdec_video_sample(const MovDecoder *movie, uint32_t index,
                                    uint32_t *size);
 const uint8_t *movdec_audio_bytes(const MovDecoder *movie, uint32_t *size);

@@ -44,6 +44,12 @@ HWND gt_scale_main_window(void);
  * active. */
 void gt_scale_service_frame_input(void);
 
+/* For the end of a battle movie loop's pass: rests until GetTickCount()
+ * leaves tick, the value the pass worked with.  ret points to the return
+ * address of the game's selector call on the stack; only the known places
+ * rest, and only with idle_rest on. */
+void gt_scale_rest_for_tick(const DWORD *ret, DWORD tick);
+
 /* Called on the window's thread when USER32's modal move/size loop starts
  * (entering = 1) and ends (entering = 0).  The game's thread is blocked
  * inside that loop; the proxy keeps the movies it can drive itself playing

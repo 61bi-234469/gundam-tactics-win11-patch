@@ -1,6 +1,42 @@
 Gundam Tactics Windows 11 compatibility patch
 CHANGELOG
 
+v1.5.0 - 2026-12-31
+--------------------
+- Sharp picture on displays scaled above 100% (Windows used to enlarge the
+  whole window, which blurred it). Window sizes are now real pixels; a
+  saved position and size are converted. `[display]` `high_dpi=0` keeps the
+  old way. gundam.exe Phase 8 loads the proxy before the main window is
+  created, so that the title bar and menu bar get the right size too.
+- Much lower CPU load. The original game waits by asking again and again
+  and kept one processor core fully busy in every scene; the patch now
+  rests in those waits: menus, messages, movies, and while minimized. The
+  battle map is left as it was, because its speed depends on this.
+  `[display]` `idle_rest=0` turns it off.
+- Fixed: after minimizing and restoring the window, the background music
+  went on thin and with the wrong instruments (since v1.0.15). Windows 11
+  closes the MIDI output when the music is paused; the instruments and
+  volumes are now sent again.
+- The pause when the music changes to another song (START and STOP in a
+  battle) can be set: `[audio]` `song_gap_ms` for the silence and
+  `song_tail_ms` for how long the old song goes on. The defaults, 1250 and
+  700, follow a video of the PC version and are close to what v1.4.2 did.
+- Fixed: the sortie movies covered the place name below them and were
+  stretched. They are shown at their intended size, 576x384.
+- Fixed: a sortie movie went on, with its sound, while the window was
+  minimized.
+- Fixed: dragging the title bar of a maximized window did not restore it;
+  holding Alt+Enter flipped fullscreen back and forth; a `scale` too large
+  for the screen opened a window that did not fit; a half-drawn frame could
+  appear; the game's clocks could go wrong when Windows had been running
+  for 8 or 24 days; trace logs grew without limit.
+- Installer: works after the game folder was moved, undoes everything it
+  can when a step fails and names what it could not, and accepts folders
+  with [ ] in their name.
+- Removed unused code from the QTIM32 proxy.
+- apply.ps1 and revert.ps1 accept the files of v1.4.0-v1.4.2 and upgrade or
+  remove them.
+
 v1.4.2 - 2026-11-28
 --------------------
 - Fixed: applying the patch failed ("existing AppCompat value has no

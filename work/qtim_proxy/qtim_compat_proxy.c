@@ -33,18 +33,6 @@ static int g_gdi_trace_enabled = 0;
 static int g_mci_trace_enabled = 0;
 static int g_midi_loop_fix_enabled = 0;
 static int g_input_fix_enabled = 0;
-enum {
-    GDI_FIX_OFF = 0,
-    GDI_FIX_BMI_NEGATIVE = 1,
-    GDI_FIX_FLIP_ROWS = 2
-};
-enum {
-    GDI_FIX_CALLER_407392 = 1u << 0,
-    GDI_FIX_CALLER_409289 = 1u << 1,
-    GDI_FIX_CALLERS_DEFAULT = GDI_FIX_CALLER_407392 | GDI_FIX_CALLER_409289
-};
-static int g_gdi_fix_mode = GDI_FIX_OFF;
-static unsigned g_gdi_fix_callers = GDI_FIX_CALLERS_DEFAULT;
 static CRITICAL_SECTION g_state_lock;
 static CRITICAL_SECTION g_log_lock;
 static int g_locks_ready = 0;
@@ -52,15 +40,7 @@ static DWORD g_tls_index = TLS_OUT_OF_INDEXES;
 static volatile LONG g_gdi_logging = 0;
 static volatile LONG g_message_pump_logged = 0;
 
-enum { CACHE_PATH_MAX = 1024 };
-
-typedef enum MovieAudioMode {
-    AUDIO_MODE_UNSET = 0,
-    AUDIO_MODE_REALTIME = 1,
-    AUDIO_MODE_PICTURE = 2
-} MovieAudioMode;
-
-/* The movie's whole PCM track and the real-time mode's header for it.  A
+/* The movie's whole PCM track and the header for it.  A
  * header handed to WinMM must keep its address from prepare until unprepare
  * succeeds, so this object is never copied: a movie owns it by pointer and
  * passes the pointer on to its AudioTeardown. */
@@ -75,24 +55,14 @@ typedef struct MovieMap {
     uint32_t handle;
     char rel_path[128];
     MovDecoder *decoder;
-    MovieAudioMode audio_mode;
-    uint32_t last_picture_time;
+    int audio_wanted; /* the game has idled (0x36) the movie */
     HWAVEOUT audio_out;
     AudioFull *audio_full;
-    int audio_streaming;
-    uint32_t audio_cursor;
-    uint32_t audio_last_movie_time;
-    struct AudioChunk *audio_chunks;
+    int audio_open_failed; /* the last open failed, at audio_fail_tick */
+    DWORD audio_fail_tick;
     /* waveOutPause succeeded on audio_out for a window move/size loop. */
     int audio_paused;
 } MovieMap;
-
-typedef struct AudioChunk {
-    WAVEHDR header;
-    BYTE *data;
-    int prepared;
-    struct AudioChunk *next;
-} AudioChunk;
 
 /* Ownership is detached while g_state_lock is held, but all WinMM calls are
  * performed after the lock is released. A failed unprepare/close keeps this
@@ -100,7 +70,6 @@ typedef struct AudioChunk {
 typedef struct AudioTeardown {
     HWAVEOUT audio_out;
     AudioFull *audio_full;
-    AudioChunk *audio_chunks;
     DWORD first_try;  /* GetTickCount of the first run, 0 before it */
     DWORD last_try;
     int stuck_logged;
@@ -111,6 +80,8 @@ typedef struct ControllerMap {
     uint32_t handle;
     uint32_t movie_handle;
     DWORD start_tick;
+    int paused;       /* the game set rate 0: the clock stands at pause_tick */
+    DWORD pause_tick;
     uint32_t last_time;
     uint32_t last_frame;
     HGLOBAL last_dib;
@@ -193,11 +164,6 @@ static void free_thread_state(void) {
     }
 }
 
-typedef struct FrameCache {
-    char rel_path[128];
-    unsigned frame_count;
-} FrameCache;
-
 typedef struct EventLogState {
     char name[32];
     uint32_t sel;
@@ -206,11 +172,6 @@ typedef struct EventLogState {
     uint32_t ret;
     int initialized;
 } EventLogState;
-
-typedef struct CacheMissLog {
-    char rel_path[128];
-    char reason[32];
-} CacheMissLog;
 
 static MovieMap g_movies[32];
 static int g_movie_count = 0;
@@ -232,12 +193,8 @@ static int g_movie_file_binding_count = 0;
 static HANDLE g_shared_mapping = NULL;
 static GtControllerSharedState *g_shared = NULL;
 static AudioTeardown *g_audio_teardown_queue = NULL;
-static FrameCache g_frame_caches[32];
-static int g_frame_cache_count = 0;
 static BYTE g_seen_selectors[65536];
 static EventLogState g_event_log_states[8];
-static CacheMissLog g_cache_miss_logs[64];
-static int g_cache_miss_log_count = 0;
 static int g_selftest_requested = 0;
 static int g_selftest_done = 0;
 static int g_selftest_running = 0;
@@ -245,12 +202,15 @@ static int g_mci_selftest_done = 0;
 
 static MovieMap *find_movie(uint32_t handle);
 static ControllerMap *find_controller_for_movie(uint32_t movie_handle);
+static uint32_t controller_time_locked(const ControllerMap *controller,
+                                       const MovieMap *movie);
 static HGLOBAL make_decoded_dib(MovieMap *movie, int32_t movie_time);
 static void clear_movie_tombstones_locked(uint32_t movie_handle);
 static void clear_movie_file_bindings_locked(uint32_t movie_handle);
 static void map_movie_handle_locked(uint32_t handle, const char *path);
 static int run_controller_reuse_selftest(void);
 static int run_modal_pause_selftest(void);
+static int run_controller_pause_selftest(void);
 /* A movie whose waveOutRestart failed after a window move/size loop keeps
  * audio_paused; this asks maybe_pump_messages to retry. */
 static volatile LONG g_audio_restart_pending = 0;
@@ -347,36 +307,25 @@ static int WINAPI trace_GetObjectA(HGDIOBJ, int, LPVOID);
 static MCIERROR WINAPI trace_mciSendCommandA(MCIDEVICEID, UINT, DWORD_PTR,
                                               DWORD_PTR);
 
+/* Every line of the trace log goes through here, under g_log_lock. */
+static void write_log_locked(const char *text, DWORD size) {
+    static const char full[] = "trace_log_full\n";
+    static LONG total;
+    DWORD written = 0;
+    if (total >= GT_TRACE_LOG_LIMIT) return;
+    total += (LONG)size;
+    if (total >= GT_TRACE_LOG_LIMIT) {
+        text = full;
+        size = sizeof(full) - 1;
+    }
+    WriteFile(g_log, text, size, &written, NULL);
+}
+
 static void log_text(const char *text) {
     if (g_log == INVALID_HANDLE_VALUE) return;
     if (g_locks_ready) EnterCriticalSection(&g_log_lock);
-    DWORD written = 0;
-    WriteFile(g_log, text, (DWORD)strlen(text), &written, NULL);
+    write_log_locked(text, (DWORD)strlen(text));
     if (g_locks_ready) LeaveCriticalSection(&g_log_lock);
-}
-
-static const char *movie_audio_mode_name(MovieAudioMode mode) {
-    return mode == AUDIO_MODE_REALTIME ? "realtime" : "picture";
-}
-
-static void set_movie_audio_mode_locked(MovieMap *movie, MovieAudioMode mode,
-                                        const char *reason) {
-    char buf[256];
-    int written;
-    if (!movie || mode == AUDIO_MODE_UNSET || movie->audio_mode == mode) return;
-    movie->audio_mode = mode;
-    if (g_log == INVALID_HANDLE_VALUE) return;
-    written = snprintf(buf, sizeof(buf),
-                       "%lu\taudio_mode\thandle=%08X\tmode=%s\treason=%s\tpath=\"%s\"\n",
-                       (unsigned long)GetTickCount(), (unsigned)movie->handle,
-                       movie_audio_mode_name(mode), reason ? reason : "unknown",
-                       movie->rel_path);
-    if (written > 0) log_text(buf);
-}
-
-static void reset_movie_audio_position_locked(MovieMap *movie) {
-    if (!movie) return;
-    movie->last_picture_time = 0;
 }
 
 static void gdi_log_text(const char *text) {
@@ -429,10 +378,7 @@ static void log_event(const char *event, uint32_t sel, uint32_t arg0, uint32_t a
         (unsigned)arg0,
         (unsigned)arg1,
         (unsigned)ret);
-    if (n > 0) {
-        DWORD written = 0;
-        WriteFile(g_log, buf, (DWORD)n, &written, NULL);
-    }
+    if (n > 0) write_log_locked(buf, (DWORD)n);
     if (g_locks_ready) LeaveCriticalSection(&g_log_lock);
 }
 
@@ -508,6 +454,8 @@ static void shared_publish_controller_state(const ControllerMap *controller,
     g_shared->movie_handle = movie->handle;
     g_shared->controller_handle = controller->handle;
     g_shared->start_tick = controller->start_tick;
+    g_shared->paused = controller->paused != 0;
+    g_shared->pause_tick = controller->pause_tick;
     g_shared->timescale = movdec_movie_timescale(movie->decoder);
     g_shared->duration = movdec_movie_duration(movie->decoder);
     g_shared->active = 1;
@@ -564,6 +512,7 @@ static void shared_reset_movie_clock(uint32_t movie_handle) {
     for (int i = g_controller_count - 1; i >= 0; i--) {
         if (g_controllers[i].movie_handle == movie_handle) {
             g_controllers[i].start_tick = GetTickCount();
+            g_controllers[i].pause_tick = g_controllers[i].start_tick;
             g_controllers[i].last_time = 0;
             g_controllers[i].last_frame = UINT32_MAX;
             g_controllers[i].done_logged = 0;
@@ -579,17 +528,22 @@ static void shared_reset_movie_clock(uint32_t movie_handle) {
  * then copies each validated page chunk into a local buffer.
  */
 static size_t copy_readable_memory(const void *src, void *dst, size_t want) {
-    SYSTEM_INFO system_info;
+    const uintptr_t page_size = 4096u; /* x86 */
+    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
     uintptr_t current = (uintptr_t)src;
     uintptr_t end;
-    uintptr_t page_size;
     size_t copied = 0;
 
     if (!src || !dst || !want || current < 0x10000u ||
         current > UINTPTR_MAX - want) return 0;
     end = current + want;
-    GetSystemInfo(&system_info);
-    page_size = system_info.dwPageSize ? (uintptr_t)system_info.dwPageSize : 4096u;
+    /* The caller's own stack, i.e. the arguments of every QTIM32 call: the
+     * part between these limits is committed and readable. */
+    if (current >= (uintptr_t)tib->StackLimit &&
+        end <= (uintptr_t)tib->StackBase) {
+        memcpy(dst, src, want);
+        return want;
+    }
 
     while (current < end) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -692,10 +646,7 @@ static void log_mci_call(MCIDEVICEID device, UINT command, DWORD_PTR flags,
         (unsigned long)GetTickCount(), (unsigned)device, (unsigned)command,
         (unsigned)flags, (unsigned long)result, (unsigned)mode, game_state,
         (unsigned)midi_device, suppressed);
-    if (written > 0) {
-        DWORD bytes_written = 0;
-        WriteFile(g_log, buf, (DWORD)written, &bytes_written, NULL);
-    }
+    if (written > 0) write_log_locked(buf, (DWORD)written);
     if (g_locks_ready) LeaveCriticalSection(&g_log_lock);
 }
 
@@ -1080,6 +1031,13 @@ enum { MIDI_REVIVE_INTERVAL_MS = 1000 };
 enum { MIDI_PUBLIC_ID_FIRST = 0xF000 };
 static MidiRestartDevice g_midi_restart[MIDI_RESTART_CAPACITY];
 static int g_midi_restart_enabled = 0;
+/* A switch from one song to another, as heard: how long the old song goes on
+ * after the click, and the silence before the new one.  The defaults are the
+ * PC version's in a video of 2018 (six STARTs and STOPs: 0.7 s and 1.25 s). */
+enum { SONG_TAIL_DEFAULT_MS = 700, SONG_GAP_DEFAULT_MS = 1250,
+       SONG_SWITCH_MAX_MS = 5000 };
+static DWORD g_song_tail_ms = SONG_TAIL_DEFAULT_MS;
+static DWORD g_song_gap_ms = SONG_GAP_DEFAULT_MS;
 static MCIDEVICEID g_midi_next_public = MIDI_PUBLIC_ID_FIRST;
 
 static double midi_elapsed_ms(LARGE_INTEGER start) {
@@ -1157,10 +1115,18 @@ static void midi_restart_track(MCIDEVICEID id, DWORD_PTR flags,
  * open of M07GM take hundreds of such polls, 0.7 s in the game and seconds
  * at the default timer resolution, during which the game thread and the
  * music stop.  While the proxy reopens a device (and only then, for at most
- * MIDI_FAST_SLEEP_MAX_MS) its Sleep(4) only yields the processor: the open
+ * MIDI_FAST_SLEEP_MAX_MS), its Sleep(4) only yields the processor: the open
  * takes about 1-10 ms.  Otherwise each poll on the game's thread services
  * caption/border presses first, so the window can be dragged while the game
  * switches its music.
+ *
+ * gundam.exe has no wait of its own when it switches songs (FUN_004215A0
+ * opens, plays and closes Gmsys_on.mid, then closes the old song and opens
+ * the new one), so the pause between two songs was the time these calls take,
+ * about 0.8 s with the old song and 1.1 s of silence.  Without a pause the
+ * battle's START and STOP feel wrong, so the proxy makes the calls fast and
+ * waits itself (SongSwitch below).  A song that starts when none is playing
+ * keeps the sequencer's pace.
  *
  * mciseq.dll must not be kept loaded: on Windows 11 every sequencer that has
  * played and is then closed leaves an entry used in mciseq's 500-entry list
@@ -1319,6 +1285,100 @@ static void midi_fast_sleep_end(void) {
     InterlockedExchange(&g_mciseq_fast_sleep, 0);
 }
 
+/* The game's switch from one song to the next.  It begins with the open of
+ * Gmsys_on.mid while the old song is playing. */
+typedef struct SongSwitch {
+    int active;
+    int silent;             /* the old song is closed */
+    LARGE_INTEGER pressed;  /* the first open */
+    LARGE_INTEGER silence;  /* the close of the old song */
+} SongSwitch;
+static SongSwitch g_song_switch;
+/* Measured at the speakers: the old song is still heard this long after its
+ * close, and the new one's first note comes this long after its MCI_PLAY. */
+enum { SONG_STOP_MS = 120, SONG_START_MS = 295 };
+
+static int is_song(const MidiRestartDevice *dev) {
+    const char *name = strrchr(dev->element, '\\');
+    return dev->game_id && dev->real_id &&
+        lstrcmpiA(name ? name + 1 : dev->element, "Gmsys_on.mid") != 0;
+}
+
+static int is_song_id(MCIDEVICEID real_id) {
+    for (int i = 0; i < MIDI_RESTART_CAPACITY; i++)
+        if (is_song(&g_midi_restart[i]) &&
+            g_midi_restart[i].real_id == real_id) return 1;
+    return 0;
+}
+
+static int is_song_playing(void) {
+    for (int i = 0; i < MIDI_RESTART_CAPACITY; i++)
+        if (is_song(&g_midi_restart[i]) && g_midi_restart[i].played) return 1;
+    return 0;
+}
+
+/* The game's thread stands still here, as it did in the slow MCI calls; the
+ * window can still be dragged. */
+static void song_wait(LARGE_INTEGER start, DWORD ms) {
+    while (midi_elapsed_ms(start) < (double)ms) {
+        gt_scale_service_frame_input();
+        Sleep(4);
+    }
+}
+
+/* Before the game's own MCI call.  Returns 1 when it is part of a switch
+ * between songs, whose opens and closes run with the fast Sleep. */
+static int song_switch_step(MCIDEVICEID device, UINT command) {
+    SongSwitch *sw = &g_song_switch;
+    if (command == MCI_OPEN && is_song_playing()) {
+        sw->active = 1;
+        sw->silent = 0;
+        QueryPerformanceCounter(&sw->pressed);
+    }
+    if (!sw->active) return 0;
+    if (command == MCI_CLOSE && sw->silent && is_song_id(device)) {
+        sw->active = 0; /* the new song is given up without being played */
+    } else if (command == MCI_CLOSE && !sw->silent && is_song_id(device)) {
+        if (g_song_tail_ms > SONG_STOP_MS)
+            song_wait(sw->pressed, g_song_tail_ms - SONG_STOP_MS);
+        QueryPerformanceCounter(&sw->silence);
+        sw->silent = 1;
+    } else if (command == MCI_PLAY && sw->silent && is_song_id(device)) {
+        const DWORD shortest = SONG_START_MS - SONG_STOP_MS;
+        if (g_song_gap_ms > shortest)
+            song_wait(sw->silence, g_song_gap_ms - shortest);
+        sw->active = 0;
+    }
+    return 1;
+}
+
+/* The game's own MCI call. */
+static MCIERROR mci_send_for_game(MCIDEVICEID device, UINT command,
+                                  DWORD_PTR flags, DWORD_PTR param) {
+    LARGE_INTEGER start;
+    MCIERROR result;
+    char buf[96];
+    int written;
+    int fast;
+    if (!g_midi_restart_enabled ||
+        (command != MCI_OPEN && command != MCI_CLOSE &&
+         command != MCI_PLAY) || !mciseq_hooked_now())
+        return p_real_mciSendCommandA(device, command, flags, param);
+    fast = song_switch_step(device, command);
+    if (command == MCI_PLAY)
+        return p_real_mciSendCommandA(device, command, flags, param);
+    QueryPerformanceCounter(&start);
+    if (fast) midi_fast_sleep_begin();
+    result = p_real_mciSendCommandA(device, command, flags, param);
+    if (fast) midi_fast_sleep_end();
+    if (result != 0) g_song_switch.active = 0;
+    written = snprintf(buf, sizeof(buf), "midi_switch\tcmd=%s\tret=%lu\t"
+                       "ms=%.1f\n", command == MCI_OPEN ? "open" : "close",
+                       (unsigned long)result, midi_elapsed_ms(start));
+    if (written > 0) log_text(buf);
+    return result;
+}
+
 /* Opens the device's file; on success it becomes the device's real ID. */
 static MCIERROR midi_restart_open(MidiRestartDevice *dev) {
     MCI_OPEN_PARMSA open;
@@ -1464,7 +1524,7 @@ static int midi_loop_open(DWORD_PTR flags, DWORD_PTR param,
         return 0;
     }
     open.lpstrElementName = copy_path;
-    *result = p_real_mciSendCommandA(0, MCI_OPEN, flags, (DWORD_PTR)&open);
+    *result = mci_send_for_game(0, MCI_OPEN, flags, (DWORD_PTR)&open);
     written = snprintf(buf, sizeof(buf),
                        "midi_loop\tdev=%u\tret=%lu\tend_ms=%lu\teot_ms=%lu\t"
                        "game=\"%s\"\tcopy=\"%s\"\n",
@@ -1538,7 +1598,7 @@ static MCIERROR mci_command_body(MCIDEVICEID device, UINT command,
     }
     if (!handled) {
         result = p_real_mciSendCommandA ?
-            p_real_mciSendCommandA(device, command, flags, param) :
+            mci_send_for_game(device, command, flags, param) :
             (MCIERROR)MCIERR_DRIVER_INTERNAL;
     }
     if (fix && result == 0 && command == MCI_OPEN) {
@@ -1564,15 +1624,20 @@ static MCIERROR mci_command_body(MCIDEVICEID device, UINT command,
         if (restart) restart->game_id = 0;
     }
     /* The game pauses BGM on minimize (WM_SIZE) and resumes it from the poll,
-     * but Windows 11's sequencer rejects MCI_RESUME; a plain MCI_PLAY
-     * continues from the paused position.  A song started that way reports
-     * PAUSE instead of STOP when it reaches the end, so the game resumes
-     * again at the end: rewind first there, as the game does on STOP. */
+     * but Windows 11's sequencer rejects MCI_RESUME; MCI_PLAY goes on from
+     * the paused position.  The pause closed the MIDI output, and a plain
+     * MCI_PLAY sends only the coming notes to the new one: every channel is
+     * then a piano at the default volume.  With MCI_FROM the sequencer sends
+     * the instruments, volumes, pans and bends valid at that position first.
+     * A song started that way reports PAUSE instead of STOP when it reaches
+     * the end, so the game resumes again at the end: rewind first there, as
+     * the game does on STOP. */
     if (fix && command == MCI_RESUME &&
         result == MCIERR_UNSUPPORTED_FUNCTION && !(flags & MCI_NOTIFY)) {
         MCI_PLAY_PARMS play;
         MCI_STATUS_PARMS position;
         MCI_STATUS_PARMS length;
+        DWORD from = 0;
         memset(&position, 0, sizeof(position));
         memset(&length, 0, sizeof(length));
         position.dwItem = MCI_STATUS_POSITION;
@@ -1581,7 +1646,10 @@ static MCIERROR mci_command_body(MCIDEVICEID device, UINT command,
                                    (DWORD_PTR)&position) == 0 &&
             p_real_mciSendCommandA(device, MCI_STATUS, MCI_STATUS_ITEM,
                                    (DWORD_PTR)&length) == 0 &&
-            length.dwReturn != 0 && position.dwReturn >= length.dwReturn) {
+            length.dwReturn != 0 && position.dwReturn < length.dwReturn) {
+            from = MCI_FROM;
+        } else if (length.dwReturn != 0 &&
+                   position.dwReturn >= length.dwReturn) {
             MCI_SEEK_PARMS seek;
             int closed = 0;
             MCIERROR reopened = MCIERR_UNSUPPORTED_FUNCTION;
@@ -1600,9 +1668,11 @@ static MCIERROR mci_command_body(MCIDEVICEID device, UINT command,
         if (!restart || restart->real_id) {
             memset(&play, 0, sizeof(play));
             play.dwCallback = midi_play_callback(game_device);
+            play.dwFrom = (DWORD)position.dwReturn;
             result = p_real_mciSendCommandA(
                 device, MCI_PLAY,
-                (flags & MCI_WAIT) | (play.dwCallback ? MCI_NOTIFY : 0),
+                (flags & MCI_WAIT) | from |
+                    (play.dwCallback ? MCI_NOTIFY : 0),
                 (DWORD_PTR)&play);
             if (restart && result == 0) restart->played = 1;
         }
@@ -1610,9 +1680,9 @@ static MCIERROR mci_command_body(MCIDEVICEID device, UINT command,
             char buf[128];
             int written = snprintf(buf, sizeof(buf),
                                    "midi_resume\tdev=%u\tpos=%lu\tlen=%lu\t"
-                                   "ret=%lu\n", (unsigned)device,
+                                   "from=%d\tret=%lu\n", (unsigned)device,
                                    (unsigned long)position.dwReturn,
-                                   (unsigned long)length.dwReturn,
+                                   (unsigned long)length.dwReturn, from != 0,
                                    (unsigned long)result);
             if (written > 0) log_text(buf);
         }
@@ -1770,7 +1840,36 @@ static int install_mci_iat_hooks(void) {
 typedef BOOL (WINAPI *PFN_PeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
 typedef BOOL (WINAPI *PFN_GetMessageA)(LPMSG, HWND, UINT, UINT);
 typedef LONG (WINAPI *PFN_GetMessageTime)(void);
+typedef DWORD (WINAPI *PFN_GetTickCount)(void);
 
+/* The game's clock (FUN_0040C010) is GetTickCount() * 6 / 100 in 32 bits, so
+ * it falls back to 0 every 8.28 days of Windows uptime and a timed wait that
+ * spans that moment never ends.  Its input checks compare GetMessageTime() as
+ * a signed value, so past 24.86 days a new click counts as older than the
+ * stored time.  Both clocks are therefore given to the game less the same
+ * base, a multiple of 2^28 ms (3.1 days) chosen at the start: a session then
+ * begins below 3.2 days and has 5 days to the first limit.  With less uptime
+ * than that the base is 0 and nothing changes.  The base lies at least
+ * GAME_CLOCK_MARGIN_MS back, so that a message sent just before the start does
+ * not get a negative time. */
+#ifndef GAME_CLOCK_STEP /* a test build uses a small step */
+#define GAME_CLOCK_STEP 0x10000000u
+#endif
+enum { GAME_CLOCK_MARGIN_MS = 60000 };
+static DWORD g_game_clock_base = 0;
+
+static DWORD game_clock_base(DWORD now) {
+    if (now < GAME_CLOCK_MARGIN_MS) return 0;
+    return (now - GAME_CLOCK_MARGIN_MS) & ~(DWORD)(GAME_CLOCK_STEP - 1);
+}
+
+/* GetMessageTime is 0 until the thread retrieves its first message; a time
+ * known to come from a message is converted even when it is 0. */
+static LONG game_message_time(LONG real, DWORD base, int from_message) {
+    return real || from_message ? (LONG)((DWORD)real - base) : 0;
+}
+
+static PFN_GetTickCount p_real_GetTickCount = NULL;
 static PFN_PeekMessageA p_real_PeekMessageA = NULL;
 static PFN_GetMessageA p_real_GetMessageA = NULL;
 static PFN_GetMessageTime p_real_GetMessageTime = NULL;
@@ -1796,7 +1895,7 @@ typedef struct InputIatHookRecord {
     const char *name;
 } InputIatHookRecord;
 
-enum { INPUT_IAT_HOOK_CAPACITY = 4 };
+enum { INPUT_IAT_HOOK_CAPACITY = 4 }; /* the four of install_input_iat_hooks */
 static InputIatHookRecord g_input_iat_hooks[INPUT_IAT_HOOK_CAPACITY];
 static unsigned g_input_iat_hook_count = 0;
 
@@ -1868,8 +1967,10 @@ static void note_retrieved_message(const MSG *msg) {
 static LONG held_input_time(const MSG *msg) {
     if (!g_input_fix_enabled) return (LONG)msg->time;
     note_retrieved_message(msg);
-    return input_time_report(&g_input_time, GetCurrentThreadId(),
-                             (LONG)msg->time);
+    return game_message_time(input_time_report(&g_input_time,
+                                               GetCurrentThreadId(),
+                                               (LONG)msg->time),
+                             g_game_clock_base, 1);
 }
 
 static BOOL WINAPI hook_PeekMessageA(LPMSG msg, HWND hwnd, UINT first,
@@ -1887,8 +1988,15 @@ static BOOL WINAPI hook_GetMessageA(LPMSG msg, HWND hwnd, UINT first,
 }
 
 static LONG WINAPI hook_GetMessageTime(void) {
-    return input_time_current(&g_input_time, GetCurrentThreadId(),
-                              p_real_GetMessageTime());
+    DWORD thread = GetCurrentThreadId();
+    return game_message_time(input_time_current(&g_input_time, thread,
+                                                p_real_GetMessageTime()),
+                             g_game_clock_base,
+                             g_input_time.have && g_input_time.thread == thread);
+}
+
+static DWORD WINAPI hook_GetTickCount(void) {
+    return p_real_GetTickCount() - g_game_clock_base;
 }
 
 static int run_input_time_selftest(void) {
@@ -1915,6 +2023,29 @@ static int run_input_time_selftest(void) {
     ok &= input_time_current(&st, 2, 9000) == 9000;
     ok &= input_time_record(&st, 1, WM_MOUSEMOVE, 9100) == 9100;
     ok &= input_time_current(&st, 1, 9500) == 9100;
+    /* the game's clock: unchanged below one step, else small and in order */
+    if (GAME_CLOCK_STEP == 0x10000000u) {
+        static const DWORD starts[] = {715827000u, 2147483000u, 4294967000u,
+                                       268495456u};
+        unsigned i;
+        ok &= game_clock_base(100) == 0 && game_clock_base(268000000u) == 0;
+        for (i = 0; i < sizeof(starts) / sizeof(starts[0]); i++) {
+            DWORD base = game_clock_base(starts[i]);
+            DWORD first = starts[i] - base;
+            DWORD later = starts[i] + 5u * 86400000u - base; /* 5 days */
+            ok &= first >= GAME_CLOCK_MARGIN_MS && later > first &&
+                  later < 0xFFFFFFFFu / 6u;
+            ok &= game_message_time((LONG)(starts[i] - 1000u), base, 1) > 0 &&
+                  game_message_time((LONG)(starts[i] + 2000u), base, 1) >
+                      game_message_time((LONG)starts[i], base, 1);
+        }
+        ok &= game_message_time(0, 0x10000000u, 0) == 0;
+        /* a message stamped 0 as the tick count wraps stays in order */
+        ok &= game_message_time((LONG)0xFFFFFFF0u, 0xF0000000u, 1) <
+                  game_message_time(0, 0xF0000000u, 1) &&
+              game_message_time(0, 0xF0000000u, 1) <
+                  game_message_time(0x10, 0xF0000000u, 1);
+    }
     return ok;
 }
 
@@ -1972,6 +2103,7 @@ static int install_input_iat_hooks(void) {
     IMAGE_DATA_DIRECTORY directory;
     PIMAGE_IMPORT_DESCRIPTOR imports;
     BYTE *peek_slot = NULL, *get_slot = NULL, *time_slot = NULL;
+    BYTE *tick_slot = NULL;
     int failed = 0;
 
     if (!module) return 0;
@@ -1988,7 +2120,8 @@ static int install_input_iat_hooks(void) {
         const char *dll_name = (const char *)(base + imports->Name);
         DWORD *original_thunks;
         DWORD *iat_thunks;
-        if (lstrcmpiA(dll_name, "user32.dll") != 0) continue;
+        if (lstrcmpiA(dll_name, "user32.dll") != 0 &&
+            lstrcmpiA(dll_name, "kernel32.dll") != 0) continue;
         if (!imports->OriginalFirstThunk) continue;
         original_thunks = (DWORD *)(base + imports->OriginalFirstThunk);
         iat_thunks = (DWORD *)(base + imports->FirstThunk);
@@ -1998,7 +2131,8 @@ static int install_input_iat_hooks(void) {
             if (IMAGE_SNAP_BY_ORDINAL32(*original_thunks)) continue;
             import_name = (IMAGE_IMPORT_BY_NAME *)(base + *original_thunks);
             name = (const char *)import_name->Name;
-            if (lstrcmpA(name, "PeekMessageA") == 0) peek_slot = (BYTE *)iat_thunks;
+            if (lstrcmpA(name, "GetTickCount") == 0) tick_slot = (BYTE *)iat_thunks;
+            else if (lstrcmpA(name, "PeekMessageA") == 0) peek_slot = (BYTE *)iat_thunks;
             else if (lstrcmpA(name, "GetMessageA") == 0) get_slot = (BYTE *)iat_thunks;
             else if (lstrcmpA(name, "GetMessageTime") == 0) time_slot = (BYTE *)iat_thunks;
         }
@@ -2018,15 +2152,25 @@ static int install_input_iat_hooks(void) {
         patch_input_iat_entry(time_slot, "GetMessageTime",
                               (void *)(uintptr_t)hook_GetMessageTime,
                               (void **)&p_real_GetMessageTime) <= 0) failed = 1;
+    if (!failed && tick_slot) {
+        g_game_clock_base = game_clock_base(GetTickCount());
+        if (patch_input_iat_entry(tick_slot, "GetTickCount",
+                                  (void *)(uintptr_t)hook_GetTickCount,
+                                  (void **)&p_real_GetTickCount) <= 0)
+            failed = 1;
+    }
     if (failed) {
+        g_game_clock_base = 0;
         restore_input_iat_hooks();
         log_text("input_fix=off\treason=iat_patch_failed\n");
         return 0;
     }
     {
         char buf[64];
-        int written = snprintf(buf, sizeof(buf), "input_fix=on\thooks=%u\n",
-                               g_input_iat_hook_count);
+        int written = snprintf(buf, sizeof(buf),
+                               "input_fix=on\thooks=%u\tclock_base=%lu\n",
+                               g_input_iat_hook_count,
+                               (unsigned long)g_game_clock_base);
         if (written > 0) log_text(buf);
     }
     return 1;
@@ -2195,114 +2339,6 @@ static int gdi_trace_requested(void) {
     if (length && (value[0] == '1' || value[0] == 'y' || value[0] == 'Y' ||
                    value[0] == 't' || value[0] == 'T')) return 1;
     return 0;
-}
-
-static int gdi_fix_requested(void) {
-    char value[32];
-    DWORD length = GetEnvironmentVariableA("QTIM_GDI_FIX", value, sizeof(value));
-    if (!length || length >= sizeof(value)) return GDI_FIX_OFF;
-    if (lstrcmpiA(value, "bmi_negative") == 0) return GDI_FIX_BMI_NEGATIVE;
-    if (lstrcmpiA(value, "flip_rows") == 0) return GDI_FIX_FLIP_ROWS;
-    return GDI_FIX_OFF;
-}
-
-static unsigned gdi_fix_callers_requested(void) {
-    char value[128];
-    DWORD length = GetEnvironmentVariableA("QTIM_GDI_FIX_CALLERS", value, sizeof(value));
-    unsigned mask = GDI_FIX_CALLERS_DEFAULT;
-    char *token;
-
-    if (!length || length >= sizeof(value)) return mask;
-    mask = 0;
-    token = strtok(value, ",; \t\r\n");
-    while (token) {
-        char *end = NULL;
-        unsigned long caller = strtoul(token, &end, 16);
-        if (end != token && *end == '\0') {
-            if (caller == 0x00407392ul) mask |= GDI_FIX_CALLER_407392;
-            if (caller == 0x00409289ul) mask |= GDI_FIX_CALLER_409289;
-        }
-        token = strtok(NULL, ",; \t\r\n");
-    }
-    return mask;
-}
-
-static const char *gdi_fix_name(int mode) {
-    switch (mode) {
-        case GDI_FIX_BMI_NEGATIVE: return "bmi_negative";
-        case GDI_FIX_FLIP_ROWS: return "flip_rows";
-        default: return "off";
-    }
-}
-
-static int gdi_fix_caller(uint32_t caller) {
-    if (caller == 0x00407392u) return (g_gdi_fix_callers & GDI_FIX_CALLER_407392) != 0;
-    if (caller == 0x00409289u) return (g_gdi_fix_callers & GDI_FIX_CALLER_409289) != 0;
-    return 0;
-}
-
-static const char *gdi_fix_callers_name(void) {
-    switch (g_gdi_fix_callers) {
-        case 0: return "none";
-        case GDI_FIX_CALLER_407392: return "00407392";
-        case GDI_FIX_CALLER_409289: return "00409289";
-        default: return "00407392,00409289";
-    }
-}
-
-/* The two target call sites pass a 576x416, 8bpp BITMAPINFO with a palette.
- * Keep the copy bounded, while still allowing the usual DIB header variants.
- */
-enum { GDI_FIX_BMI_STORAGE = 8192 };
-
-static size_t gdi_fix_bmi_bytes(const BITMAPINFOHEADER *header) {
-    size_t colors = 0;
-    size_t header_bytes;
-    if (!header || header->biSize < sizeof(BITMAPINFOHEADER) ||
-        header->biSize > GDI_FIX_BMI_STORAGE) return 0;
-    header_bytes = (size_t)header->biSize;
-    if (header->biCompression == BI_BITFIELDS &&
-        header->biSize == sizeof(BITMAPINFOHEADER)) {
-        colors = 3;
-    } else if (header->biBitCount <= 8) {
-        colors = header->biClrUsed ? header->biClrUsed : (1u << header->biBitCount);
-    }
-    if (colors > (GDI_FIX_BMI_STORAGE - header_bytes) / sizeof(RGBQUAD)) return 0;
-    return header_bytes + colors * sizeof(RGBQUAD);
-}
-
-static int gdi_fix_layout(const BITMAPINFOHEADER *header,
-                          size_t *row_bytes, size_t *row_count,
-                          size_t *total_bytes) {
-    uint64_t width;
-    uint64_t bits_per_row;
-    uint64_t rows;
-    uint64_t stride;
-    LONG height;
-    if (!header || !row_bytes || !row_count || !total_bytes ||
-        header->biWidth <= 0 || header->biBitCount == 0) return 0;
-    height = header->biHeight;
-    rows = (height < 0) ? (uint64_t)(-(int64_t)height) : (uint64_t)height;
-    if (rows == 0) return 0;
-    width = (uint64_t)(uint32_t)header->biWidth;
-    bits_per_row = width * (uint64_t)header->biBitCount;
-    if (bits_per_row > UINT64_MAX - 31u) return 0;
-    stride = ((bits_per_row + 31u) / 32u) * 4u;
-    if (stride == 0 || stride > SIZE_MAX || rows > SIZE_MAX / stride) return 0;
-    *row_bytes = (size_t)stride;
-    *row_count = (size_t)rows;
-    *total_bytes = (size_t)(stride * rows);
-    return 1;
-}
-
-static void log_gdi_fix_mode(void) {
-    char buf[128];
-    int written;
-    if (g_gdi_log == INVALID_HANDLE_VALUE) return;
-    written = snprintf(buf, sizeof(buf), "%lu\tgdi_fix=%s\tgdi_fix_callers=%s\n",
-                       (unsigned long)GetTickCount(), gdi_fix_name(g_gdi_fix_mode),
-                       gdi_fix_callers_name());
-    if (written > 0) gdi_log_text(buf);
 }
 
 static void log_getobject_dibsection(HGDIOBJ object, int cb_buffer,
@@ -2629,23 +2665,6 @@ static void drop_pending_movie_state(CompatThreadState *state,
     clear_pending_movie_state(state);
 }
 
-static void free_audio_chunk(AudioChunk *chunk) {
-    if (!chunk) return;
-    if (chunk->data) HeapFree(GetProcessHeap(), 0, chunk->data);
-    HeapFree(GetProcessHeap(), 0, chunk);
-}
-
-static int unprepare_audio_chunk(HWAVEOUT audio_out, AudioChunk *chunk) {
-    MMRESULT result;
-    if (!chunk || !chunk->prepared) return 1;
-    if (!audio_out) return 0;
-    result = waveOutUnprepareHeader(audio_out, &chunk->header,
-                                    sizeof(chunk->header));
-    if (result != MMSYSERR_NOERROR) return 0;
-    chunk->prepared = 0;
-    return 1;
-}
-
 static void free_audio_full(AudioFull *full) {
     if (!full) return;
     if (full->data) HeapFree(GetProcessHeap(), 0, full->data);
@@ -2672,44 +2691,6 @@ static void log_audio_devices(const char *event, LONG pending) {
     if (written > 0) log_text(buf);
 }
 
-static void free_audio_chunks(MovieMap *movie) {
-    AudioChunk **link;
-    AudioChunk *chunk;
-    if (!movie) return;
-    link = &movie->audio_chunks;
-    while (*link) {
-        chunk = *link;
-        if (chunk->prepared &&
-            !unprepare_audio_chunk(movie->audio_out, chunk)) {
-            link = &chunk->next;
-            continue;
-        }
-        *link = chunk->next;
-        free_audio_chunk(chunk);
-    }
-}
-
-static void reap_audio_chunks(MovieMap *movie) {
-    AudioChunk **link;
-    AudioChunk *chunk;
-    if (!movie || !movie->audio_out) return;
-    link = &movie->audio_chunks;
-    while (*link) {
-        chunk = *link;
-        if (!(chunk->header.dwFlags & WHDR_DONE)) {
-            link = &chunk->next;
-            continue;
-        }
-        if (chunk->prepared &&
-            !unprepare_audio_chunk(movie->audio_out, chunk)) {
-            link = &chunk->next;
-            continue;
-        }
-        *link = chunk->next;
-        free_audio_chunk(chunk);
-    }
-}
-
 enum { AUDIO_TEARDOWN_RETRY_MS = 100, AUDIO_TEARDOWN_STUCK_MS = 5000 };
 
 static void log_audio_teardown_stuck(AudioTeardown *teardown, DWORD now,
@@ -2727,8 +2708,6 @@ static void log_audio_teardown_stuck(AudioTeardown *teardown, DWORD now,
 }
 
 static int audio_teardown_run(AudioTeardown *teardown) {
-    AudioChunk **link;
-    AudioChunk *chunk;
     MMRESULT result;
     int complete = 1;
     const char *failed = "none";
@@ -2757,20 +2736,7 @@ static int audio_teardown_run(AudioTeardown *teardown) {
                 failed = "unprepare";
             }
         }
-        link = &teardown->audio_chunks;
-        while (*link) {
-            chunk = *link;
-            if (chunk->prepared &&
-                !unprepare_audio_chunk(teardown->audio_out, chunk)) {
-                complete = 0;
-                failed = "unprepare_chunk";
-                link = &chunk->next;
-                continue;
-            }
-            *link = chunk->next;
-            free_audio_chunk(chunk);
-        }
-        if (complete && !teardown->audio_chunks) {
+        if (complete) {
             result = waveOutClose(teardown->audio_out);
             if (result == MMSYSERR_NOERROR) {
                 teardown->audio_out = NULL;
@@ -2783,7 +2749,7 @@ static int audio_teardown_run(AudioTeardown *teardown) {
             }
         }
     }
-    if (!teardown->audio_out && !teardown->audio_chunks &&
+    if (!teardown->audio_out &&
         !(teardown->audio_full && teardown->audio_full->prepared)) {
         free_audio_full(teardown->audio_full);
         teardown->audio_full = NULL;
@@ -2794,25 +2760,19 @@ static int audio_teardown_run(AudioTeardown *teardown) {
     return complete;
 }
 
-/* Hands the movie's device, PCM/header object and chunks to a teardown by
+/* Hands the movie's device and PCM/header object to a teardown by
  * pointer: nothing WinMM may still reference is copied or cleared. */
 static AudioTeardown *detach_movie_audio_state(MovieMap *movie) {
     AudioTeardown *teardown;
     if (!movie) return NULL;
-    if (!movie->audio_out && !movie->audio_full && !movie->audio_chunks)
-        return NULL;
+    if (!movie->audio_out && !movie->audio_full) return NULL;
     teardown = (AudioTeardown *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                           sizeof(*teardown));
     if (!teardown) return NULL;
     teardown->audio_out = movie->audio_out;
     teardown->audio_full = movie->audio_full;
-    teardown->audio_chunks = movie->audio_chunks;
     movie->audio_out = NULL;
     movie->audio_full = NULL;
-    movie->audio_streaming = 0;
-    movie->audio_cursor = 0;
-    movie->audio_last_movie_time = UINT32_MAX;
-    movie->audio_chunks = NULL;
     movie->audio_paused = 0;
     return teardown;
 }
@@ -2828,8 +2788,7 @@ static int queue_movie_audio_teardown_locked(MovieMap *movie) {
     AudioTeardown *teardown;
     if (!movie) return 1;
     teardown = detach_movie_audio_state(movie);
-    if (!teardown && (movie->audio_out || movie->audio_full ||
-                      movie->audio_chunks)) return 0;
+    if (!teardown && (movie->audio_out || movie->audio_full)) return 0;
     queue_audio_teardown_locked(teardown);
     return 1;
 }
@@ -2892,17 +2851,6 @@ static void stop_movie_audio(MovieMap *movie) {
         HeapFree(GetProcessHeap(), 0, teardown);
     else
         enqueue_audio_teardown(teardown);
-}
-
-static void reset_movie_audio_stream(MovieMap *movie) {
-    MMRESULT result;
-    if (!movie || !movie->audio_out) return;
-    result = waveOutReset(movie->audio_out);
-    if (result != MMSYSERR_NOERROR) return;
-    free_audio_chunks(movie);
-    if (movie->audio_chunks) return;
-    movie->audio_cursor = 0;
-    movie->audio_last_movie_time = UINT32_MAX;
 }
 
 static int release_movie(MovieMap *movie) {
@@ -3135,6 +3083,7 @@ static ControllerMap *create_controller_locked(MovieMap *movie,
     controller->last_time = 0;
     controller->last_frame = UINT32_MAX;
     controller->target_hwnd = (HWND)(uintptr_t)target_hwnd;
+    /* The whole screen, until set_controller_rect has a usable RECT. */
     controller->dst_x = 0;
     controller->dst_y = 0;
     controller->dst_cx = 576;
@@ -3144,30 +3093,35 @@ static ControllerMap *create_controller_locked(MovieMap *movie,
     return controller;
 }
 
+/* Uses the caller's RECT as the movie's place in its window.  An unreadable
+ * or empty one leaves the current place. */
+static int set_controller_rect(ControllerMap *controller, uint32_t rect_ptr) {
+    RECT rect;
+    int64_t cx, cy;
+    if (!rect_ptr || copy_readable_memory((const void *)(uintptr_t)rect_ptr,
+                                          &rect, sizeof(rect)) != sizeof(rect))
+        return 0;
+    cx = (int64_t)rect.right - rect.left;
+    cy = (int64_t)rect.bottom - rect.top;
+    if (cx <= 0 || cy <= 0 || cx > 4096 || cy > 4096) return 0;
+    controller->dst_x = rect.left;
+    controller->dst_y = rect.top;
+    controller->dst_cx = (int)cx;
+    controller->dst_cy = (int)cy;
+    controller->target_valid = 1;
+    return 1;
+}
+
 static void update_controller_target_locked(uint32_t movie_handle,
                                             uint32_t rect_ptr,
                                             uint32_t hdc_value,
                                             uint32_t hwnd_value) {
-    RECT rect;
-    int valid = 0;
-    if (rect_ptr && copy_readable_memory((const void *)(uintptr_t)rect_ptr,
-                                         &rect, sizeof(rect)) == sizeof(rect)) {
-        if (rect.right > rect.left && rect.bottom > rect.top &&
-            rect.right - rect.left <= 4096 && rect.bottom - rect.top <= 4096)
-            valid = 1;
-    }
     for (int i = g_controller_count - 1; i >= 0; i--) {
         ControllerMap *controller = &g_controllers[i];
         if (controller->movie_handle != movie_handle) continue;
         controller->target_hwnd = (HWND)(uintptr_t)hwnd_value;
         controller->target_hdc = (HDC)(uintptr_t)hdc_value;
-        if (valid) {
-            controller->dst_x = rect.left;
-            controller->dst_y = rect.top;
-            controller->dst_cx = rect.right - rect.left;
-            controller->dst_cy = rect.bottom - rect.top;
-            controller->target_valid = 1;
-        }
+        set_controller_rect(controller, rect_ptr);
     }
 }
 
@@ -3213,14 +3167,19 @@ static int open_movie_audio_device(MovieMap *movie, const uint8_t *source,
                          CALLBACK_NULL);
     if (result != MMSYSERR_NOERROR) {
         movie->audio_out = NULL;
+        movie->audio_open_failed = 1;
+        movie->audio_fail_tick = GetTickCount();
         free_audio_full(full);
         return 0;
     }
+    movie->audio_open_failed = 0;
     movie->audio_full = full;
     InterlockedIncrement(&g_audio_devices_opened);
     log_audio_devices("open", g_audio_teardown_pending);
     return 1;
 }
+
+enum { AUDIO_RETRY_MS = 1000 };
 
 static int open_movie_audio(MovieMap *movie) {
     const MovTrackInfo *audio;
@@ -3229,6 +3188,11 @@ static int open_movie_audio(MovieMap *movie) {
     WAVEFORMATEX format;
     if (!movie || !movie->decoder || movie->audio_out) return movie &&
         movie->audio_out != NULL;
+    /* Without an output device every frame would copy the track and try to
+     * open one again. */
+    if (movie->audio_open_failed &&
+        (DWORD)(GetTickCount() - movie->audio_fail_tick) < AUDIO_RETRY_MS)
+        return 0;
     audio = movdec_audio_info(movie->decoder);
     source = movdec_audio_bytes(movie->decoder, &bytes);
     if (!audio || !source || !bytes || !audio->sample_rate || !audio->channels)
@@ -3268,10 +3232,17 @@ static void write_full_movie_audio(MovieMap *movie) {
 }
 
 static void start_movie_audio(MovieMap *movie) {
-    if (!movie || movie->audio_streaming ||
-        (movie->audio_full && movie->audio_full->prepared)) return;
+    if (!movie || (movie->audio_full && movie->audio_full->prepared)) return;
     if (!open_movie_audio(movie) || !movie->audio_full) return;
     write_full_movie_audio(movie);
+}
+
+/* Whether an idle (0x36) may start the movie's sound.  Not while paused: the
+ * track would run ahead of the stopped picture; the first idle after the
+ * resume starts it. */
+static int idle_starts_audio(const ControllerMap *controller,
+                             const MovieMap *movie) {
+    return movie->audio_wanted && !controller->paused;
 }
 
 /* GoToBeginning must rewind an already active real-time stream without
@@ -3290,129 +3261,7 @@ static void restart_realtime_movie_audio(MovieMap *movie) {
         if (result != MMSYSERR_NOERROR) return;
         movie->audio_full->prepared = 0;
     }
-    free_audio_chunks(movie);
-    if (movie->audio_chunks) return;
-    movie->audio_streaming = 0;
-    movie->audio_cursor = 0;
-    movie->audio_last_movie_time = UINT32_MAX;
     write_full_movie_audio(movie);
-}
-
-static uint32_t movie_audio_target_bytes(const MovieMap *movie,
-                                         uint32_t movie_time) {
-    const MovTrackInfo *audio;
-    uint32_t movie_scale;
-    uint64_t audio_time;
-    uint64_t target;
-    if (!movie || !movie->decoder || !movie->audio_full ||
-        !movie->audio_full->bytes) return 0;
-    audio = movdec_audio_info(movie->decoder);
-    movie_scale = movdec_movie_timescale(movie->decoder);
-    if (!audio || !movie_scale) return 0;
-    if (audio->duration && audio->timescale) {
-        audio_time = (uint64_t)movie_time * audio->timescale / movie_scale;
-        if (audio_time > audio->duration) audio_time = audio->duration;
-        target = audio_time * movie->audio_full->bytes / audio->duration;
-    } else if (audio->sample_rate && audio->channels &&
-               audio->bits_per_sample) {
-        target = (uint64_t)movie_time * audio->sample_rate *
-                 audio->channels * audio->bits_per_sample / (8u * movie_scale);
-    } else {
-        target = 0;
-    }
-    if (target > movie->audio_full->bytes) target = movie->audio_full->bytes;
-    return (uint32_t)target;
-}
-
-static void log_audio_stream(const MovieMap *movie, uint32_t movie_time,
-                             uint32_t bytes) {
-    char buf[320];
-    int written;
-    if (!movie || g_log == INVALID_HANDLE_VALUE) return;
-    written = snprintf(buf, sizeof(buf),
-                       "%lu\taudio_stream\thandle=%08X\ttime=%lu\t"
-                       "bytes=%lu\tcursor=%lu\tpath=\"%s\"\n",
-                       (unsigned long)GetTickCount(), (unsigned)movie->handle,
-                       (unsigned long)movie_time, (unsigned long)bytes,
-                       (unsigned long)movie->audio_cursor, movie->rel_path);
-    if (written > 0) log_text(buf);
-}
-
-static void stream_movie_audio(MovieMap *movie, uint32_t movie_time) {
-    uint32_t lookahead;
-    uint32_t target;
-    uint32_t queued = 0;
-    const uint32_t chunk_limit = 16384u;
-    if (!movie || !movie->decoder) return;
-    if (!movie->audio_streaming) {
-        if (!open_movie_audio(movie)) return;
-        movie->audio_streaming = 1;
-        movie->audio_cursor = 0;
-        movie->audio_last_movie_time = UINT32_MAX;
-    }
-    reap_audio_chunks(movie);
-    if (movie->audio_last_movie_time != UINT32_MAX &&
-        movie_time < movie->audio_last_movie_time) {
-        reset_movie_audio_stream(movie);
-    }
-    if (movie->audio_last_movie_time == movie_time) {
-        log_audio_stream(movie, movie_time, 0);
-        return;
-    }
-    lookahead = movdec_movie_timescale(movie->decoder) / 10u;
-    if (lookahead == 0) lookahead = 1;
-    if (movie_time > UINT32_MAX - lookahead)
-        target = UINT32_MAX;
-    else
-        target = movie_time + lookahead;
-    if (target > movdec_movie_duration(movie->decoder))
-        target = movdec_movie_duration(movie->decoder);
-    target = movie_audio_target_bytes(movie, target);
-    while (movie->audio_cursor < target) {
-        AudioChunk *chunk;
-        uint32_t bytes = target - movie->audio_cursor;
-        MMRESULT result;
-        if (bytes > chunk_limit) bytes = chunk_limit;
-        chunk = (AudioChunk *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                                        sizeof(*chunk));
-        if (!chunk) break;
-        chunk->data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, bytes);
-        if (!chunk->data) {
-            HeapFree(GetProcessHeap(), 0, chunk);
-            break;
-        }
-        memcpy(chunk->data, movie->audio_full->data + movie->audio_cursor,
-               bytes);
-        chunk->header.lpData = (LPSTR)chunk->data;
-        chunk->header.dwBufferLength = bytes;
-        result = waveOutPrepareHeader(movie->audio_out, &chunk->header,
-                                      sizeof(chunk->header));
-        if (result != MMSYSERR_NOERROR) {
-            HeapFree(GetProcessHeap(), 0, chunk->data);
-            HeapFree(GetProcessHeap(), 0, chunk);
-            break;
-        }
-        chunk->prepared = 1;
-        result = waveOutWrite(movie->audio_out, &chunk->header,
-                              sizeof(chunk->header));
-        if (result != MMSYSERR_NOERROR) {
-            if (!unprepare_audio_chunk(movie->audio_out, chunk)) {
-                /* WAVERR_STILLPLAYING and every other unprepare failure keep
-                 * the driver-owned header/data alive for reap/teardown. */
-                chunk->next = movie->audio_chunks;
-                movie->audio_chunks = chunk;
-            } else {
-                free_audio_chunk(chunk);
-            }
-            break;
-        }
-        chunk->next = movie->audio_chunks;
-        movie->audio_chunks = chunk;
-        movie->audio_cursor += bytes;
-        queued += bytes;
-    }
-    movie->audio_last_movie_time = movie_time;
-    log_audio_stream(movie, movie_time, queued);
 }
 
 static int is_known_cvid_path(const char *path) {
@@ -3493,7 +3342,6 @@ static void map_movie_handle_locked(uint32_t handle, const char *path) {
     }
     if (!g_movies[slot].decoder)
         log_event("cvid_fallback", 0x2A, handle, 0, 0);
-    g_movies[slot].audio_last_movie_time = UINT32_MAX;
 
     char buf[256];
     {
@@ -3608,6 +3456,9 @@ static int restart_paused_audio(int *attempted) {
     InterlockedExchange(&g_audio_restart_pending, 0);
     EnterCriticalSection(&g_state_lock);
     for (i = 0; i < g_movie_count && count < MODAL_CAPACITY; i++) {
+        ControllerMap *controller = find_controller_for_movie(
+            g_movies[i].handle);
+        if (controller && controller->paused) continue;
         if (g_movies[i].audio_paused && g_movies[i].audio_out) {
             outs[count] = g_movies[i].audio_out;
             movies[count] = g_movies[i].handle;
@@ -3713,7 +3564,8 @@ static void modal_loop_notify(int entering) {
              * themselves; the battle sprites play in hidden windows and the
              * game composites their frames, so those wait like the game. */
             if (movie && movie->decoder && controller->poll_tick &&
-                movie->audio_mode == AUDIO_MODE_REALTIME &&
+                !controller->paused &&
+                movie->audio_wanted &&
                 main_window && controller->target_hwnd == main_window &&
                 (DWORD)(g_modal_start_tick - controller->poll_tick) <=
                     MODAL_PLAY_RECENT_MS &&
@@ -3733,7 +3585,7 @@ static void modal_loop_notify(int entering) {
         for (i = 0; i < g_movie_count && count < MODAL_CAPACITY; i++) {
             if (g_movies[i].handle && g_movies[i].audio_out &&
                 !g_movies[i].audio_paused &&
-                !(g_movies[i].audio_mode == AUDIO_MODE_REALTIME &&
+                !(g_movies[i].audio_wanted &&
                   modal_playing_movie_locked(g_movies[i].handle))) {
                 outs[count] = g_movies[i].audio_out;
                 movies[count] = g_movies[i].handle;
@@ -3772,6 +3624,7 @@ static void modal_loop_notify(int entering) {
             controller->start_tick != g_modal_controller_starts[i])
             continue;
         controller->start_tick += elapsed;
+        controller->pause_tick += elapsed;
         shifted++;
         if (g_shared && g_shared->magic == GT_CONTROLLER_SHARED_MAGIC &&
             g_shared->active &&
@@ -3781,6 +3634,7 @@ static void modal_loop_notify(int entering) {
              * start, leaving its identity and the journal alone. */
             gt_controller_shared_begin_write(g_shared);
             g_shared->start_tick = controller->start_tick;
+            g_shared->pause_tick = controller->pause_tick;
             gt_controller_shared_end_write(g_shared);
             shared_shifted = 1;
         }
@@ -3798,11 +3652,56 @@ static void modal_loop_notify(int entering) {
     if (written > 0) log_text(buf);
 }
 
-static const char *path_for_movie(uint32_t handle) {
-    for (int i = g_movie_count - 1; i >= 0; i--) {
-        if (g_movies[i].handle == handle) return g_movies[i].rel_path;
+/* For the CMGR proxy (by name): the game's MCDoAction(controller,
+ * mcActionPlay, rate).  Rate 0 stops the emulated controller's clock and its
+ * real-time audio where they are; another rate goes on from there. */
+void __stdcall GtControllerPlay(uint32_t handle, uint32_t rate) {
+    ControllerMap *controller;
+    MovieMap *movie;
+    HWAVEOUT out = NULL;
+    uint32_t movie_handle = 0;
+    DWORD now;
+    int changed = 0;
+    char buf[128];
+    int written;
+
+    if (!g_locks_ready) return;
+    EnterCriticalSection(&g_state_lock);
+    now = GetTickCount();
+    controller = find_controller(handle);
+    movie = controller ? find_movie(controller->movie_handle) : NULL;
+    if (movie && (rate == 0) != (controller->paused != 0)) {
+        changed = 1;
+        movie_handle = movie->handle;
+        if (rate == 0) {
+            controller->paused = 1;
+            controller->pause_tick = now;
+            if (movie->audio_wanted &&
+                !movie->audio_paused)
+                out = movie->audio_out;
+        } else {
+            controller->start_tick += now - controller->pause_tick;
+            controller->paused = 0;
+        }
+        /* Only a controller that is the shared one: a paused older one must
+         * not take its place. */
+        if (g_shared && g_shared->magic == GT_CONTROLLER_SHARED_MAGIC &&
+            g_shared->active && g_shared->controller_handle == handle)
+            shared_refresh_controller(controller, movie);
     }
-    return NULL;
+    LeaveCriticalSection(&g_state_lock);
+    if (!changed) return;
+    if (out && waveOutPause(out) == MMSYSERR_NOERROR) {
+        EnterCriticalSection(&g_state_lock);
+        movie = find_movie(movie_handle);
+        if (movie && movie->audio_out == out) movie->audio_paused = 1;
+        LeaveCriticalSection(&g_state_lock);
+    }
+    if (rate != 0 && !g_modal_paused) restart_paused_audio(NULL);
+    written = snprintf(buf, sizeof(buf),
+                       "%lu\tcontroller_play\tcontroller=%08X\trate=%08X\n",
+                       (unsigned long)now, (unsigned)handle, (unsigned)rate);
+    if (written > 0) log_text(buf);
 }
 
 static uint32_t selftest_dispatch(uint32_t sel, uint32_t arg0, uint32_t arg1,
@@ -3870,7 +3769,6 @@ static int run_controller_reuse_selftest(void) {
     if (!failed_map || !failed_map->decoder || !failed_controller_map) {
         passed = 0;
     } else {
-        failed_map->audio_mode = AUDIO_MODE_PICTURE;
         failed_controller = failed_controller_map->handle;
     }
     LeaveCriticalSection(&g_state_lock);
@@ -4035,8 +3933,6 @@ static int run_controller_reuse_selftest(void) {
     failed_controller_map = failed_map ? create_controller_locked(failed_map, 0) : NULL;
     if (!failed_map || !failed_map->decoder || !failed_controller_map)
         passed = 0;
-    else
-        failed_map->audio_mode = AUDIO_MODE_PICTURE;
     LeaveCriticalSection(&g_state_lock);
     if (selftest_dispatch(0x07, failed_movie, 0x12345678u, 0, 0, NULL) != 0)
         passed = 0;
@@ -4051,8 +3947,6 @@ static int run_controller_reuse_selftest(void) {
     failed_controller_map = failed_map ? create_controller_locked(failed_map, 0) : NULL;
     if (!failed_map || !failed_map->decoder || !failed_controller_map)
         passed = 0;
-    else
-        failed_map->audio_mode = AUDIO_MODE_PICTURE;
     failed_controller = failed_controller_map ? failed_controller_map->handle : 0;
     LeaveCriticalSection(&g_state_lock);
     if (selftest_dispatch(0x07, failed_movie, failed_controller, 0, 0,
@@ -4064,6 +3958,84 @@ static int run_controller_reuse_selftest(void) {
     reset_selftest_state_locked();
     LeaveCriticalSection(&g_state_lock);
     drain_audio_teardowns();
+    return passed;
+}
+
+/* MCDoAction rate 0 must stop the clock (locally and in the shared slot) and
+ * the audio, and rate 0x10000 must go on from the same time.  Setting the
+ * same rate twice must change nothing. */
+static int run_controller_pause_selftest(void) {
+    const uint32_t movie_handle = 0x05123450u;
+    const char *smc_path = "Movie\\HMZK\\HMZK_06.mov";
+    uint32_t handle = 0;
+    uint32_t at_pause = 0;
+    uint32_t held = 1;
+    uint32_t resumed = 0;
+    int audio_open = 0;
+    int audio_paused = 0;
+    int audio_restarted = 0;
+    int shared_ok = 0;
+    int passed = 1;
+    MovieMap *movie;
+    ControllerMap *controller;
+    char buf[192];
+    int written;
+
+    EnterCriticalSection(&g_state_lock);
+    reset_selftest_state_locked();
+    map_movie_handle_locked(movie_handle, smc_path);
+    movie = find_movie(movie_handle);
+    controller = movie ? create_controller_locked(movie, 0) : NULL;
+    if (!movie || !movie->decoder || !controller) {
+        passed = 0;
+    } else {
+        movie->audio_wanted = 1;
+        controller->start_tick -= 200;
+        handle = controller->handle;
+    }
+    LeaveCriticalSection(&g_state_lock);
+    if (passed) {
+        start_movie_audio(movie);
+        audio_open = movie->audio_out != NULL;
+        GtControllerPlay(handle, 0);
+        EnterCriticalSection(&g_state_lock);
+        at_pause = controller_time_locked(controller, movie);
+        audio_paused = movie->audio_paused;
+        if (idle_starts_audio(controller, movie)) passed = 0;
+        LeaveCriticalSection(&g_state_lock);
+        Sleep(150);
+        GtControllerPlay(handle, 0);
+        EnterCriticalSection(&g_state_lock);
+        held = controller_time_locked(controller, movie);
+        shared_ok = g_shared && g_shared->controller_handle == handle &&
+            g_shared->paused && g_shared->pause_tick == controller->pause_tick;
+        LeaveCriticalSection(&g_state_lock);
+        GtControllerPlay(handle, 0x10000);
+        GtControllerPlay(handle, 0x10000);
+        EnterCriticalSection(&g_state_lock);
+        resumed = controller_time_locked(controller, movie);
+        audio_restarted = audio_open && !movie->audio_paused;
+        if (!idle_starts_audio(controller, movie)) passed = 0;
+        if (g_shared->paused || g_shared->start_tick != controller->start_tick)
+            shared_ok = 0;
+        if (!at_pause || held != at_pause || resumed < held ||
+            (uint64_t)(resumed - held) * 1000u >
+                100u * (uint64_t)movdec_movie_timescale(movie->decoder) ||
+            !shared_ok || (audio_open && (!audio_paused || !audio_restarted)))
+            passed = 0;
+        LeaveCriticalSection(&g_state_lock);
+    }
+    EnterCriticalSection(&g_state_lock);
+    reset_selftest_state_locked();
+    LeaveCriticalSection(&g_state_lock);
+    drain_audio_teardowns();
+    written = snprintf(buf, sizeof(buf),
+                       "controller_pause_selftest_detail=at=%lu\theld=%lu\t"
+                       "resumed=%lu\taudio=%s\tshared_ok=%d\n",
+                       (unsigned long)at_pause, (unsigned long)held,
+                       (unsigned long)resumed, audio_open ? "tested" : "skipped",
+                       shared_ok);
+    if (written > 0) log_text(buf);
     return passed;
 }
 
@@ -4164,127 +4136,6 @@ static int run_modal_pause_selftest(void) {
     return passed;
 }
 
-static HGLOBAL load_bmp_as_dib(const char *path) {
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-
-    DWORD size = GetFileSize(h, NULL);
-    if (size <= 14 || size == INVALID_FILE_SIZE) {
-        CloseHandle(h);
-        return NULL;
-    }
-
-    BYTE header[14];
-    DWORD got = 0;
-    if (!ReadFile(h, header, 14, &got, NULL) || got != 14 || header[0] != 'B' || header[1] != 'M') {
-        CloseHandle(h);
-        return NULL;
-    }
-
-    DWORD dib_size = size - 14;
-    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, dib_size);
-    if (!hg) {
-        CloseHandle(h);
-        return NULL;
-    }
-
-    BYTE *dst = (BYTE *)GlobalLock(hg);
-    if (!dst) {
-        GlobalFree(hg);
-        CloseHandle(h);
-        return NULL;
-    }
-
-    DWORD read_total = 0;
-    while (read_total < dib_size) {
-        DWORD chunk = 0;
-        DWORD want = dib_size - read_total;
-        if (want > 65536) want = 65536;
-        if (!ReadFile(h, dst + read_total, want, &chunk, NULL) || chunk == 0) break;
-        read_total += chunk;
-    }
-
-    GlobalUnlock(hg);
-    CloseHandle(h);
-
-    if (read_total != dib_size) {
-        GlobalFree(hg);
-        return NULL;
-    }
-    return hg;
-}
-
-static void build_cache_dir(const char *movie_path, char *out, size_t out_size) {
-    const char *rel = movie_path;
-    if (lstrlenA(rel) > 6 && _strnicmp(rel, "Movie\\", 6) == 0) rel += 6;
-
-    snprintf(out, out_size, "MovieCache\\%s", rel);
-
-    char *last_dot = NULL;
-    for (char *p = out; *p; p++) {
-        if (*p == '.') last_dot = p;
-    }
-    if (last_dot) *last_dot = '\0';
-}
-
-static void log_cache_miss_once(const char *movie_path, const char *reason) {
-    if (!movie_path || !movie_path[0]) return;
-    if (g_log == INVALID_HANDLE_VALUE) return;
-
-    for (int i = 0; i < g_cache_miss_log_count; i++) {
-        if (lstrcmpiA(g_cache_miss_logs[i].rel_path, movie_path) == 0 &&
-            lstrcmpiA(g_cache_miss_logs[i].reason, reason) == 0) {
-            return;
-        }
-    }
-
-    if (g_cache_miss_log_count < (int)(sizeof(g_cache_miss_logs) / sizeof(g_cache_miss_logs[0]))) {
-        lstrcpynA(g_cache_miss_logs[g_cache_miss_log_count].rel_path, movie_path,
-                  sizeof(g_cache_miss_logs[g_cache_miss_log_count].rel_path));
-        lstrcpynA(g_cache_miss_logs[g_cache_miss_log_count].reason, reason,
-                  sizeof(g_cache_miss_logs[g_cache_miss_log_count].reason));
-        g_cache_miss_log_count++;
-    }
-
-    char cache_dir[CACHE_PATH_MAX];
-    build_cache_dir(movie_path, cache_dir, sizeof(cache_dir));
-
-    char buf[320];
-    int written = snprintf(buf, sizeof(buf),
-                           "%lu\tcache_miss\tpath=\"%s\"\tcache=\"%s\"\treason=\"%s\"\n",
-                           (unsigned long)GetTickCount(), movie_path, cache_dir, reason);
-    if (written > 0) log_text(buf);
-}
-
-static unsigned count_cache_frames_for_path(const char *movie_path) {
-    for (int i = 0; i < g_frame_cache_count; i++) {
-        if (lstrcmpiA(g_frame_caches[i].rel_path, movie_path) == 0) {
-            return g_frame_caches[i].frame_count;
-        }
-    }
-
-    char cache_dir[CACHE_PATH_MAX];
-    build_cache_dir(movie_path, cache_dir, sizeof(cache_dir));
-    if (lstrlenA(cache_dir) > CACHE_PATH_MAX - 32) return 0;
-
-    unsigned count = 0;
-    for (unsigned i = 1; i < 10000; i++) {
-        char bmp_path[CACHE_PATH_MAX];
-        wsprintfA(bmp_path, "%s\\frame_%04u.bmp", cache_dir, i);
-        if (GetFileAttributesA(bmp_path) == INVALID_FILE_ATTRIBUTES) break;
-        count = i;
-    }
-
-    if (g_frame_cache_count < (int)(sizeof(g_frame_caches) / sizeof(g_frame_caches[0]))) {
-        lstrcpynA(g_frame_caches[g_frame_cache_count].rel_path, movie_path,
-                  sizeof(g_frame_caches[g_frame_cache_count].rel_path));
-        g_frame_caches[g_frame_cache_count].frame_count = count;
-        g_frame_cache_count++;
-    }
-    return count;
-}
-
 static HGLOBAL make_decoded_dib(MovieMap *movie, int32_t movie_time) {
     const MovTrackInfo *video;
     const uint8_t *pixels, *palette;
@@ -4350,7 +4201,8 @@ static uint32_t controller_time_locked(const ControllerMap *controller,
     scale = movdec_movie_timescale(movie->decoder);
     duration = movdec_movie_duration(movie->decoder);
     if (!scale || !duration) return 0;
-    elapsed = GetTickCount() - controller->start_tick;
+    elapsed = (controller->paused ? controller->pause_tick : GetTickCount()) -
+        controller->start_tick;
     time = (uint64_t)elapsed * scale / 1000u;
     if (time >= duration) return duration;
     return (uint32_t)time;
@@ -4563,61 +4415,6 @@ static HGLOBAL make_black_dib_for_handle(uint32_t handle) {
                           video ? video->height : 64);
 }
 
-static HGLOBAL make_cached_dib(uint32_t handle, int32_t movie_time) {
-    MovieMap *movie = find_movie(handle);
-    if (movie && movie->decoder &&
-        lstrcmpA(movdec_codec(movie->decoder), "smc ") == 0)
-        return make_decoded_dib(movie, movie_time);
-
-    const char *path = path_for_movie(handle);
-    if (!path) return NULL;
-
-    unsigned frame_count = count_cache_frames_for_path(path);
-    if (!frame_count) {
-        log_cache_miss_once(path, "no_frames");
-        return NULL;
-    }
-
-    unsigned frame = movie_time < 0 ? 1u : (unsigned)movie_time + 1u;
-    if (movie && movie->decoder)
-        frame = movdec_frame_index_for_time(movie->decoder, movie_time) + 1u;
-    if (frame > frame_count) frame = frame_count;
-    char cache_dir[CACHE_PATH_MAX];
-    char bmp_path[CACHE_PATH_MAX];
-    build_cache_dir(path, cache_dir, sizeof(cache_dir));
-    if (lstrlenA(cache_dir) > CACHE_PATH_MAX - 32) return NULL;
-    wsprintfA(bmp_path, "%s\\frame_%04u.bmp", cache_dir, frame);
-
-    HGLOBAL dib = load_bmp_as_dib(bmp_path);
-    if (!dib) {
-        log_cache_miss_once(path, "load_failed");
-    }
-    if (dib) {
-        static uint32_t last_cache_log_handle = 0;
-        static int32_t last_cache_log_time = INT32_MIN;
-        static char last_cache_log_path[128];
-        if (last_cache_log_handle != handle ||
-            last_cache_log_time != movie_time ||
-            lstrcmpiA(last_cache_log_path, path) != 0) {
-            last_cache_log_handle = handle;
-            last_cache_log_time = movie_time;
-            lstrcpynA(last_cache_log_path, path, sizeof(last_cache_log_path));
-
-            char buf[256];
-            int written = snprintf(buf, sizeof(buf),
-                                   "%lu\tcache_PicToDIB\thandle=%08X\ttime=%08X\tpath=\"%s\"\tbmp=\"%s\"\tret=%08X\n",
-                                   (unsigned long)GetTickCount(),
-                                   (unsigned)handle,
-                                   (unsigned)movie_time,
-                                   path,
-                                   bmp_path,
-                                   (unsigned)(uintptr_t)dib);
-            if (written > 0) log_text(buf);
-        }
-    }
-    return dib;
-}
-
 /* Frame layout after pushfl; pushal in proxy_EntryPoint:
  *   f[0]=edi f[1]=esi f[2]=ebp f[3]=esp_snapshot
  *   f[4]=ebx f[5]=edx f[6]=ecx f[7]=eax
@@ -4705,6 +4502,10 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
         if (g_log != INVALID_HANDLE_VALUE)
             log_text(passed ? "modal_pause_selftest=PASS\n"
                             : "modal_pause_selftest=FAIL\n");
+        passed = run_controller_pause_selftest();
+        if (g_log != INVALID_HANDLE_VALUE)
+            log_text(passed ? "controller_pause_selftest=PASS\n"
+                            : "controller_pause_selftest=FAIL\n");
     }
 
     if (sel == 0x2C) {
@@ -4776,6 +4577,13 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
             lstrcmpA(movdec_codec(movie->decoder), "smc ") == 0) {
             controller = create_controller_locked(movie, arg3);
             if (controller) {
+                /* NewMovieController(movie, RECT *, flags 0xB, hwnd).  The
+                 * flags are top-left, scale to fit and no controller bar, so
+                 * the picture fills the RECT.  FUN_0040CDC0 passes twice the
+                 * movie's size: the whole screen for the 288x208 movies, but
+                 * 576x384 for the 288x192 sortie movies, which leaves the
+                 * place name FUN_00406E90 drew at y=384 visible. */
+                set_controller_rect(controller, arg1);
                 log_controller_line("controller_emulated", controller, 0, 0);
                 log_controller_result(controller, 0x38, controller->movie_handle,
                                       controller->handle, controller->handle);
@@ -4793,22 +4601,15 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
     if (sel == 0x31) {
         MovieMap *audio_movie = NULL;
         int restart_audio = 0;
-        int reset_audio = 0;
         EnterCriticalSection(&g_state_lock);
         MovieMap *movie = find_movie(arg0);
         if (movie && movie->decoder &&
             lstrcmpA(movdec_codec(movie->decoder), "smc ") == 0) {
-            reset_movie_audio_position_locked(movie);
             shared_reset_movie_clock(arg0);
             audio_movie = movie;
-            if (movie->audio_mode == AUDIO_MODE_REALTIME)
-                restart_audio = 1;
-            else if (movie->audio_mode == AUDIO_MODE_PICTURE &&
-                     movie->audio_streaming)
-                reset_audio = 1;
+            restart_audio = movie->audio_wanted;
             LeaveCriticalSection(&g_state_lock);
             if (restart_audio) restart_realtime_movie_audio(audio_movie);
-            if (reset_audio) reset_movie_audio_stream(audio_movie);
             drain_audio_teardowns();
             return handled_result(f, 0);
         }
@@ -4848,6 +4649,8 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
         HWND pump_hwnd = NULL;
         int handled = 0;
         int start_audio = 0;
+        int unfinished = 0;
+        DWORD poll_tick = 0;
         MovieMap *audio_movie = NULL;
         ControllerDraw draw;
         memset(&draw, 0, sizeof(draw));
@@ -4865,20 +4668,16 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
                 result = movdec_movie_duration(movie->decoder);
                 handled = 1;
             } else if (controller) {
-                /* The controller clock and controller rendering are always
-                 * real-time driven.  Audio mode is deliberately independent:
-                 * a later GetMoviePict may switch only the audio path. */
-                controller->poll_tick = GetTickCount();
+                poll_tick = controller->poll_tick = GetTickCount();
                 if (sel == 0x36) {
-                    if (movie->audio_mode == AUDIO_MODE_UNSET)
-                        set_movie_audio_mode_locked(movie, AUDIO_MODE_REALTIME,
-                                                    "first_0x36_idle");
-                    if (movie->audio_mode == AUDIO_MODE_REALTIME)
-                        start_audio = 1;
+                    movie->audio_wanted = 1;
+                    start_audio = idle_starts_audio(controller, movie);
                     audio_movie = movie;
                 }
                 draw_controller_frame_locked(controller, movie, &draw);
                 result = controller->last_time;
+                unfinished = sel == 0x36 &&
+                    result < movdec_movie_duration(movie->decoder);
                 handled = 1;
             }
             result_movie_handle = movie->handle;
@@ -4895,6 +4694,8 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
             if (start_audio) start_movie_audio(audio_movie);
             if (sel == 0x36) maybe_pump_messages(pump_hwnd);
             drain_audio_teardowns();
+            if (unfinished)
+                gt_scale_rest_for_tick((const DWORD *)&f[11], poll_tick);
             return handled_result(f, result);
         }
         bound = controller_binding_in_args_locked(arg0, arg1, arg2, arg3,
@@ -4973,9 +4774,7 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
     if (sel == 0x14) {
         FakePicture *picture = (FakePicture *)HeapAlloc(
             GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*picture));
-        MovieMap *audio_movie = NULL;
         HWND pump_hwnd = NULL;
-        int stream_audio = 0;
         if (!picture) return handled_result(f, 0);
         picture->magic = FAKE_PICTURE_MAGIC;
         picture->handle = arg0;
@@ -4984,24 +4783,8 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
         MovieMap *movie = find_movie(arg0);
         ControllerMap *controller = movie ? find_controller_for_movie(arg0) : NULL;
         pump_hwnd = controller ? controller->target_hwnd : NULL;
-        if (movie && movie->decoder &&
-            lstrcmpA(movdec_codec(movie->decoder), "smc ") == 0 &&
-            !controller) {
-            /* v1.0.3 did not enter the picture-time audio path while an
-             * emulated controller was alive.  Keep real-time waveOut audio
-             * untouched in that case; resetting/unpreparing it while the
-             * dispatcher lock is held can stall the game in WinMM. */
-            if (movie->audio_mode == AUDIO_MODE_UNSET) {
-                set_movie_audio_mode_locked(movie, AUDIO_MODE_PICTURE,
-                                            "first_GetMoviePict");
-            }
-            movie->last_picture_time = arg1;
-            audio_movie = movie;
-            stream_audio = 1;
-        }
         LeaveCriticalSection(&g_state_lock);
         maybe_pump_messages(pump_hwnd);
-        if (stream_audio) stream_movie_audio(audio_movie, arg1);
         drain_audio_teardowns();
         log_event("fake_GetMoviePict", sel, arg0, arg1,
                   (uint32_t)(uintptr_t)picture);
@@ -5018,7 +4801,8 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
         if (sel == 0x2E) {
             HGLOBAL dib;
             EnterCriticalSection(&g_state_lock);
-            dib = make_cached_dib(picture_snapshot.handle, picture_snapshot.movie_time);
+            dib = make_decoded_dib(find_movie(picture_snapshot.handle),
+                                   picture_snapshot.movie_time);
             if (!dib) dib = make_black_dib_for_handle(picture_snapshot.handle);
             LeaveCriticalSection(&g_state_lock);
             log_event("fake_PicToDIB", sel, picture_snapshot.handle,
@@ -5049,57 +4833,12 @@ static int WINAPI trace_StretchDIBits(HDC hdc, int x_dest, int y_dest,
                                       int w_src, int h_src, const VOID *bits,
                                       const BITMAPINFO *bmi, UINT usage, DWORD rop) {
     uint32_t caller = gdi_caller_va();
-    const VOID *call_bits = bits;
-    const BITMAPINFO *call_bmi = bmi;
-    BYTE bmi_storage[GDI_FIX_BMI_STORAGE];
-    BITMAPINFOHEADER bmi_header;
-    BYTE *flipped_bits = NULL;
-    BYTE *source_bits = NULL;
-    size_t bmi_bytes = 0;
-    size_t row_bytes = 0;
-    size_t row_count = 0;
-    size_t total_bytes = 0;
-
-    if (g_gdi_fix_mode != GDI_FIX_OFF && gdi_fix_caller(caller) && bmi &&
-        copy_readable_memory(bmi, &bmi_header, sizeof(bmi_header)) ==
-            sizeof(bmi_header)) {
-        bmi_bytes = gdi_fix_bmi_bytes(&bmi_header);
-        if (bmi_bytes && bmi_bytes <= sizeof(bmi_storage) &&
-            copy_readable_memory(bmi, bmi_storage, bmi_bytes) == bmi_bytes) {
-            call_bmi = (const BITMAPINFO *)(const void *)bmi_storage;
-            if (g_gdi_fix_mode == GDI_FIX_BMI_NEGATIVE) {
-                ((BITMAPINFO *)(void *)bmi_storage)->bmiHeader.biHeight = -416;
-            } else if (gdi_fix_layout(&bmi_header, &row_bytes, &row_count,
-                                      &total_bytes) &&
-                       total_bytes <= 64u * 1024u * 1024u && bits) {
-                source_bits = (BYTE *)HeapAlloc(GetProcessHeap(), 0, total_bytes);
-                if (source_bits &&
-                    copy_readable_memory(bits, source_bits, total_bytes) == total_bytes) {
-                    flipped_bits = (BYTE *)HeapAlloc(GetProcessHeap(), 0, total_bytes);
-                }
-                if (source_bits && flipped_bits) {
-                    size_t row;
-                    for (row = 0; row < row_count; row++) {
-                        memcpy(flipped_bits + row * row_bytes,
-                               source_bits + (row_count - 1 - row) * row_bytes,
-                               row_bytes);
-                    }
-                    ((BITMAPINFO *)(void *)bmi_storage)->bmiHeader.biHeight =
-                        (bmi_header.biHeight < 0) ? -bmi_header.biHeight : bmi_header.biHeight;
-                    call_bits = flipped_bits;
-                }
-            }
-        }
-    }
-
     int result = p_real_StretchDIBits ?
         p_real_StretchDIBits(hdc, x_dest, y_dest, w_dest, h_dest, x_src, y_src,
-                             w_src, h_src, call_bits, call_bmi, usage, rop) : 0;
+                             w_src, h_src, bits, bmi, usage, rop) : 0;
     log_gdi_call("StretchDIBits", caller, hdc,
                  x_dest, y_dest, w_dest, h_dest,
-                 x_src, y_src, w_src, h_src, call_bmi, rop, (uintptr_t)(uint32_t)result);
-    if (flipped_bits) HeapFree(GetProcessHeap(), 0, flipped_bits);
-    if (source_bits) HeapFree(GetProcessHeap(), 0, source_bits);
+                 x_src, y_src, w_src, h_src, bmi, rop, (uintptr_t)(uint32_t)result);
     return result;
 }
 
@@ -5309,6 +5048,26 @@ static int midi_restart_requested(HMODULE self) {
                                  ini_path) != 0;
 }
 
+/* A length in ms from the environment, else from [audio] in the INI. */
+static DWORD song_ms_setting(HMODULE self, const char *env, const char *key,
+                             int def) {
+    char value[16];
+    char ini_path[MAX_PATH];
+    char *end;
+    long ms = def;
+    DWORD length = GetEnvironmentVariableA(env, value, sizeof(value));
+    int given = length && length < sizeof(value);
+    if (given) {
+        ms = strtol(value, &end, 10);
+        given = end != value && !*end;
+    }
+    if (!given)
+        ms = build_trace_ini_path(self, ini_path, sizeof(ini_path)) ?
+            (int)GetPrivateProfileIntA("audio", key, def, ini_path) : def;
+    return ms < 0 ? 0 : ms > SONG_SWITCH_MAX_MS ? SONG_SWITCH_MAX_MS
+                                                : (DWORD)ms;
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_tls_index = TlsAlloc();
@@ -5322,8 +5081,6 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
         g_trace_enabled = trace_requested(self);
         g_mci_trace_enabled = g_trace_enabled && mci_trace_requested(self);
         g_gdi_trace_enabled = gdi_trace_requested();
-        g_gdi_fix_mode = gdi_fix_requested();
-        g_gdi_fix_callers = gdi_fix_callers_requested();
         if (g_trace_enabled) {
             g_log = CreateFileA(
                 "qtim_compat_trace.log",
@@ -5373,8 +5130,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
             log_text("FATAL _EntryPoint missing\n");
             return FALSE;
         }
-        if (g_gdi_trace_enabled || g_gdi_fix_mode != GDI_FIX_OFF) {
-            log_gdi_fix_mode();
+        if (g_gdi_trace_enabled) {
             if (!install_gdi_iat_hooks()) {
                 log_text("FATAL GDI IAT hook installation failed\n");
                 return FALSE;
@@ -5399,6 +5155,12 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
             }
             g_midi_restart_enabled = g_midi_loop_fix_enabled &&
                 midi_restart_requested(self);
+            g_song_tail_ms = song_ms_setting(self, "QTIM_SONG_TAIL_MS",
+                                             "song_tail_ms",
+                                             SONG_TAIL_DEFAULT_MS);
+            g_song_gap_ms = song_ms_setting(self, "QTIM_SONG_GAP_MS",
+                                            "song_gap_ms",
+                                            SONG_GAP_DEFAULT_MS);
             log_text(g_midi_restart_enabled ? "midi_restart_reopen=on\n" :
                      "midi_restart_reopen=off\n");
         } else {

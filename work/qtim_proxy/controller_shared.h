@@ -7,7 +7,10 @@
 #include <string.h>
 
 #define GT_CONTROLLER_SHARED_NAME_PREFIX "Local\\GundamTacticsQTIMController_"
-#define GT_CONTROLLER_SHARED_MAGIC ((uint32_t)0x47544332u) /* "GTC2" */
+#define GT_CONTROLLER_SHARED_MAGIC ((uint32_t)0x47544333u) /* "GTC3" */
+/* Each trace log stops at this size (a long play with trace on once reached
+ * 9.8 GB). */
+#define GT_TRACE_LOG_LIMIT ((LONG)(100 * 1024 * 1024))
 #define GT_CONTROLLER_FAKE_HANDLE_BASE ((uint32_t)0x8088FFFFu)
 
 /* Fake controllers advance by 0x10000, preserving the low 16-bit value
@@ -52,6 +55,8 @@ typedef struct GtControllerSharedState {
     uint32_t movie_handle;
     uint32_t controller_handle;
     uint32_t start_tick;
+    uint32_t paused;      /* the clock stands at pause_tick */
+    uint32_t pause_tick;
     uint32_t timescale;
     uint32_t duration;
     LONG active;
@@ -65,6 +70,8 @@ typedef struct GtControllerSharedSnapshot {
     uint32_t movie_handle;
     uint32_t controller_handle;
     uint32_t start_tick;
+    uint32_t paused;
+    uint32_t pause_tick;
     uint32_t timescale;
     uint32_t duration;
     LONG active;
@@ -149,6 +156,8 @@ static __inline int gt_controller_shared_read_snapshot(
         snapshot->movie_handle = state->movie_handle;
         snapshot->controller_handle = state->controller_handle;
         snapshot->start_tick = state->start_tick;
+        snapshot->paused = state->paused;
+        snapshot->pause_tick = state->pause_tick;
         snapshot->timescale = state->timescale;
         snapshot->duration = state->duration;
         snapshot->active = state->active;

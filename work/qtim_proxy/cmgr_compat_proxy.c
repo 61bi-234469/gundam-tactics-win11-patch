@@ -84,8 +84,15 @@ static int trace_requested(HMODULE self) {
 }
 
 static void log_text(const char *text) {
+    static volatile LONG total;
+    static const char full[] = "trace_log_full\n";
     DWORD written;
-    if (g_log == INVALID_HANDLE_VALUE) return;
+    LONG size, before;
+    if (g_log == INVALID_HANDLE_VALUE || total >= GT_TRACE_LOG_LIMIT) return;
+    size = (LONG)strlen(text);
+    before = InterlockedExchangeAdd(&total, size);
+    if (before >= GT_TRACE_LOG_LIMIT) return;
+    if (before + size >= GT_TRACE_LOG_LIMIT) text = full;
     WriteFile(g_log, text, (DWORD)strlen(text), &written, NULL);
 }
 
@@ -301,10 +308,27 @@ static uint32_t shared_movie_time(uint32_t movie_handle) {
         snapshot.active == 0 || !snapshot.timescale ||
         (movie_handle != snapshot.movie_handle &&
          movie_handle != snapshot.controller_handle)) return 0;
-    elapsed = GetTickCount() - snapshot.start_tick;
+    elapsed = (snapshot.paused ? snapshot.pause_tick : GetTickCount()) -
+        snapshot.start_tick;
     time = (uint64_t)elapsed * snapshot.timescale / 1000u;
     if (time >= snapshot.duration) return snapshot.duration;
     return (uint32_t)time;
+}
+
+/* MCDoAction(controller, 8 = mcActionPlay, rate): the game pauses a sortie
+ * movie with rate 0 while its window is minimized (FUN_00406E90) and goes on
+ * with rate 0x10000.  The QTIM proxy owns the emulated controller's clock and
+ * audio. */
+static void forward_controller_play(uint32_t controller, uint32_t rate) {
+    typedef void (__stdcall *PFN_GtControllerPlay)(uint32_t, uint32_t);
+    static PFN_GtControllerPlay play;
+    if (!play) {
+        HMODULE qtim = GetModuleHandleA("QTIM32.DLL");
+        if (qtim)
+            play = (PFN_GtControllerPlay)(uintptr_t)GetProcAddress(
+                qtim, "GtControllerPlay");
+    }
+    if (play) play(controller, rate);
 }
 
 static uint32_t handled_result(uint32_t *f, uint32_t result) {
@@ -344,8 +368,14 @@ uint32_t __cdecl compat_dispatch(uint32_t *f) {
         log_dispatch(sel, arg0, arg1, arg2, arg3, time);
         return handled_result(f, time);
     }
+    if (bound && sel == 0x01 && arg1 == 8 && fake_controller_format(arg0)) {
+        log_dispatch(sel, arg0, arg1, arg2, arg3, 0);
+        forward_controller_play(arg0, arg2);
+        return handled_result(f, 0);
+    }
     if (bound) {
-        log_controller_unhandled(sel, arg0, arg1, arg2, arg3,
+        /* mcActionIdle comes with every pass of a movie loop: not logged. */
+        if (!(sel == 0x01 && arg1 == 1)) log_controller_unhandled(sel, arg0, arg1, arg2, arg3,
                                  controller_handle, movie_handle);
         return handled_result(f, 0);
     }

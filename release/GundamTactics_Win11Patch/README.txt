@@ -1,5 +1,5 @@
 ガンダムタクティクス MOBILITY FLEET0079
-Windows 11 互換パッチ v1.4.2
+Windows 11 互換パッチ v1.5.0
 ========================================
 
 このパッチは、Windows 11 でガンダムタクティクスを遊べるようにするためのものです。
@@ -28,6 +28,8 @@ Windows 11 で動かすと、プロパティの設定(互換モード、管理�
 また、ゲーム画面を大きなウィンドウや全画面で遊べるようになります。
 v1.4.0 からは、メニューバー、ウィンドウの位置と大きさの記憶、ゲームの同時起動
 (設定ファイルで許可したとき)にも対応しています。
+v1.5.0 からは、表示スケールが 100% より大きい画面でもぼやけず、遊んでいる間の
+CPU の使用も大きく減ります。
 
 
 ■ 用意するもの
@@ -59,8 +61,8 @@ v1.4.0 からは、メニューバー、ウィンドウの位置と大きさの�
 
 ※ ゲームを C:\Program Files などに入れている場合は、途中で「このアプリが
   デバイスに変更を加えることを許可しますか?」と出ます。「はい」を選んでください。
-※ 以前のバージョン(v1.0.x / v1.1.0 / v1.2.x / v1.3.0 / v1.4.0 / v1.4.1)のパッチを当てている場合も、そのまま同じ手順で
-  上書きできます。先に元に戻す必要はありません。
+※ 以前のバージョン(v1.0.x から v1.4.2 まで)のパッチを当てている場合も、
+  そのまま同じ手順で上書きできます。先に元に戻す必要はありません。
 
 
 ■ 96版(1996年のオリジナル版)の場合(v1.2.0 から)
@@ -103,6 +105,10 @@ CD の中身をフォルダへコピーしてから当てます。QuickTime も 
 - ゲームのウィンドウは、画面に収まる大きさ(元の 576×416 の 2 倍など)で開きます。
 - ウィンドウの端をドラッグして好きな大きさにしたり、最大化したりできます。
   縦横の比率はそのままで、余った部分は黒く表示されます。
+- Windows の「拡大/縮小」が 100% より大きい画面(125%、150% など)でも、
+  ぼやけずに表示します(v1.5.0 から)。倍率は画面の実際のドット数で数えるので、
+  scale=2 などを自分で書いている場合は、以前より小さく見えることがあります。
+  そのときは数字を大きくしてください。
 - Alt キーを押しながら Enter キーを押すと全画面表示になります。
   もう一度押すと元のウィンドウに戻ります。
 - ムービーや読み込みの最中でも、タイトルバーをドラッグしてウィンドウを
@@ -117,17 +123,26 @@ CD の中身をフォルダへコピーしてから当てます。QuickTime も 
   書ける設定:
   - scale=off      パッチを当てる前と同じ、元の大きさ(576×416)のウィンドウに戻す
   - scale=2        起動したときの大きさを 2 倍にする(1、3、4 なども指定できます。
-                   1 は元の大きさですが、off と違ってメニューバーなどが使えます)
+                   1 は元の大きさですが、off と違ってメニューバーなどが使えます。
+                   画面に入らない大きさのときは、入るいちばん大きい倍率になります)
+  - high_dpi=0     Windows の表示スケールが 100% より大きい画面で、以前の版と同じ
+                   表示(Windows による拡大。少しぼやけます)に戻す
   - filter=nearest 拡大した絵をぼかさず、ドットのくっきりした表示にする
   - filter=smooth  拡大した絵をいつもなめらかに表示する
   - fullscreen=1   起動したときから全画面表示にする
   - fade_ms=0      画面のフェードを元の速さ(一瞬)に戻す
                    (既定は 50。ミリ秒で、最大 2000 まで指定できます)
+  - idle_rest=0    ゲームが待っている間に CPU を休ませる機能を切る
   - menu=0         メニューバーを隠す
   - remember_window=0  ウィンドウの位置と大きさを記憶しない
                    (記憶していると、起動したときの大きさは scale より記憶した方が
                    使われます。メニューの「位置と大きさを最初の状態に戻す」で
                    記憶を消せます)
+  [audio] の行に続けて書く設定:
+  - song_gap_ms=1250  BGM が別の曲に替わるとき(戦闘の START / STOP など)の、
+                   曲と曲の間の無音の長さ(ミリ秒、0〜5000)
+  - song_tail_ms=700  そのとき、押してから前の曲が止まるまでの長さ
+                   (ミリ秒、0〜5000。どちらも書かなければこの値です)
   [game] の行に続けて書く設定:
   - multi_instance=1  ゲームの同時起動を許可する(既定は 0。メニューにはありません)
 
@@ -264,7 +279,9 @@ What is fixed
   its music and the game's own loop restarts it. The Windows 11 sequencer
   also rejects the MCI resume the game sends after the window is restored
   from minimized, which left BGM silent; the proxy continues it with a play
-  from the paused position instead. To turn both off, set
+  from the paused position instead, given explicitly (MCI_FROM) so that the
+  sequencer sends the instruments and volumes again (v1.0.15 to v1.4.2 did
+  not, and the song went on as a thin piano version). To turn both off, set
   `QTIM_MIDI_LOOP_FIX=0` or put `[audio]` / `midi_loop_fix=0` in
   `qtim_compat.ini`.
 - BGM loop restart (v1.3.0): when the game restarts a song that has
@@ -280,13 +297,15 @@ What is fixed
   1 ms. mciseq.dll is not modified on disk. To turn this off, put
   `[audio]` / `midi_restart_reopen=0` in `qtim_compat.ini` or set
   `QTIM_MIDI_RESTART_REOPEN=0`; it also needs the BGM loop fix above.
+  When the game itself switches to another song (START and STOP in a
+  battle), the old song goes on for a moment and a silence follows: 0.7 s
+  and 1.25 s, as measured in a video of the PC version. `[audio]`
+  `song_tail_ms` and `song_gap_ms` (0-5000) change them; the shortest
+  possible are about 0.13 and 0.2 s. This needs the restart fix to be on.
 - Movies: the 32-bit QTIM32 proxy decodes SMC video and supplies raw 8-bit
-  and big-endian twos audio. GetMoviePict-path audio follows movie time with
-  a small lookahead. Controller clock/status and controller-frame drawing stay
+  and big-endian twos audio. Controller clock/status and controller-frame drawing stay
   real-time driven for all SMC movies. 0x38/0x2F never start audio; the first
-  0x36 starts real-time audio. While an emulated controller is active,
-  GetMoviePict does not touch audio. Only the controller-less picture path
-  uses requested movie time for audio streaming.
+  0x36 starts real-time audio. GetMoviePict does not touch audio.
   The sortie SMC movies use the emulated controller path and can complete
   without the legacy controller. CMGR32 is a companion proxy for the
   secondary movie-time dispatcher. Calls containing an active or retired
@@ -385,6 +404,21 @@ What is fixed
   start instead of `scale` (clamped to the work area and moved back on
   screen when its title bar would be out of reach). `QTIM_DISPLAY_SCALE`
   turns it off.
+- Displays scaled above 100% (v1.5.0): gundam.exe has no manifest,
+  so Windows drew it at 96 DPI and stretched the result. While scaling is
+  on, the QTIM32 proxy now makes the process per-monitor DPI aware (V2):
+  sizes and multiples are real pixels, and a whole multiple stays a whole
+  multiple when the window moves to a display with another scaling. Phase 8
+  loads the proxy just before the main window is created (the call at VA
+  0x0040F166 goes through a 16-byte code cave at VA 0x004385D0), so that
+  the title bar and the menu bar get the right size too. `[window]` has a
+  new key `dpi_aware`; a placement saved by an older version is converted.
+  `[display]` `high_dpi=0` turns it off; `scale=off` never uses it.
+- CPU load: the original game keeps one processor core busy in every scene
+  because it waits by polling. The proxy rests in the waits it knows (menus,
+  messages, movies, minimized); the battle map keeps its speed, which depends
+  on that polling. `[display]` `idle_rest=0` turns it off; with `scale=off`
+  nothing rests.
 - Several copies at once (v1.4.0, opt-in): the original WinMain helper
   quits with an ERROR box when a "Gundam" window already exists, and that
   stays the default. The check runs before the proxy is loaded, so Phase 7
@@ -462,11 +496,11 @@ the game folder never overwrites the game's QTIM32.DLL/CMGR32.DLL. The script ve
   recreated the Layers key empty when writing a value). A failed transaction
   restores all files, registry state, and the sidecar.
 
-Updating from v1.0.2-v1.0.16, v1.1.0 or v1.2.0-v1.4.1: run the new apply.ps1 on the
+Updating from v1.0.2-v1.0.16, v1.1.0 or v1.2.0-v1.4.2: run the new apply.ps1 on the
 patched folder.
 It rebuilds gundam.exe from the verified `gundam.exe.orig`; no revert is
-needed first. A QTIM32.DLL proxy from v1.0.10-v1.4.1 and the CMGR32.DLL
-proxy of v1.0.10-v1.3.0 are replaced in place (QTIM32R.DLL and CMGR32R.DLL
+needed first. A QTIM32.DLL proxy from v1.0.10-v1.4.2 and the CMGR32.DLL
+proxy of v1.0.10-v1.4.2 are replaced in place (QTIM32R.DLL and CMGR32R.DLL
 must still be the verified original runtimes). To move the game
 to a longer folder, move the whole folder
 (including `gundam.exe.orig`, QTIM32R.DLL, and CMGR32R.DLL) after applying.
@@ -491,7 +525,7 @@ Known limitations
 -----------------
 - The three Cinepak (`cvid`) movies are not natively decoded. They remain on
   the original QuickTime controller path; QuickTime 2.x is not patched.
-- Proxy cache/decoder misses return a black DIB so game progress is preferred.
+- A frame that cannot be decoded is shown black so game progress is preferred.
 - `QTIM_COMPAT_TRACE`, `QTIM_GDI_TRACE`, and related debug/trace behavior is
   OFF by default. Enable compatibility tracing with the
   `QTIM_COMPAT_TRACE=1` environment variable, or place `qtim_compat.ini` in
@@ -530,10 +564,11 @@ Reference SHA256
 ----------------
 Stock gundam.exe:
   38bde2e4513c665d1425fd00203d0000001c5b81bc37899507b6ef7129f238d3
-Patched gundam.exe (Phase 1 + 2 + 3b + 4 + 5 + 6 + 7):
-  77a2b963068f4a1b794bea234b737d1c28770a5615b1d788d6b77306c21771cd
-The patched gundam.exe changed in v1.4.0 (Phase 7).
+Patched gundam.exe (Phase 1 + 2 + 3b + 4 + 5 + 6 + 7 + 8):
+  385b2161c197028c039c22942c7fde4a3a7b2143ef8973cabeebc437d2d4c048
+The patched gundam.exe changed in v1.5.0 (Phase 8).
 Previous patched gundam.exe (accepted for upgrade):
+  v1.4.0-v1.4.2:   77a2b963068f4a1b794bea234b737d1c28770a5615b1d788d6b77306c21771cd
   v1.3.0:          505f1e8ac4746c82045ff4901975476273915ad67477e790dc9c957543909238
   v1.0.16-v1.2.2:  607299a2cd7d5aeb1375cd838cd343cd81f9289311cea659d100c700d4035ec4
   v1.0.13-v1.0.15: c693d60b73cbba731dbacbea255e845e97a0dae95cc80812316a5795e4f15942
@@ -541,11 +576,11 @@ Previous patched gundam.exe (accepted for upgrade):
 Stock QTIM32.DLL:
   dbbe7e208955c0173d2a41a8873d1ccdacdca96e42948f861768e1dde3afc77f
 Release QTIM32.dll proxy:
-  3bb1ba7b1a7cfe56099a172609da559de4adf67ba2275d89c173e28fc9623183
+  ea718f1fcdc18809b8b1d6c1133ded99b4a241975960158642d2ba9955ef45ac
 Stock CMGR32.DLL:
   9fc00aece0c9db38b7e7001d261a060567eb035a343f4d833e58fd163e80f9e4
 Release CMGR32.dll companion proxy:
-  89f75e4ffd35a63762e82abc1b9d026fd28af89ea00f525021e9362ae71fdf59
+  4b99200a9c093696bb1e83c217c198314364a51cb526b186faef35f0b75d25a2
 
 Distribution contents
 ---------------------

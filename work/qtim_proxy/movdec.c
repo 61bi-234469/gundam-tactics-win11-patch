@@ -525,7 +525,6 @@ const MovTrackInfo *movdec_video_info(const MovDecoder *movie) { return movie ? 
 const MovTrackInfo *movdec_audio_info(const MovDecoder *movie) { return movie ? &movie->audio.info : NULL; }
 uint32_t movdec_movie_timescale(const MovDecoder *movie) { return movie ? movie->movie_timescale : 0; }
 uint32_t movdec_movie_duration(const MovDecoder *movie) { return movie ? movie->movie_duration : 0; }
-size_t movdec_video_bytes(const MovDecoder *movie) { return movie ? movie->pixel_bytes : 0; }
 const uint8_t *movdec_palette_rgb(const MovDecoder *movie) { return movie ? movie->palette : NULL; }
 const char *movdec_codec(const MovDecoder *movie) { return movie ? movie->video.info.codec : ""; }
 const char *movdec_last_error(void) {
